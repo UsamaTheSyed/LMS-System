@@ -8,7 +8,14 @@ import { once } from "node:events";
 const dir = mkdtempSync(join(tmpdir(), "educore-")),
   port = 31985;
 const server = spawn(process.execPath, ["server.js"], {
-  env: { ...process.env, DATA_DIR: dir, PORT: port, OWNER_EMAIL: "" },
+  env: {
+    ...process.env,
+    DATABASE_URL: "",
+    RENDER: "false",
+    DATA_DIR: dir,
+    PORT: port,
+    OWNER_EMAIL: "",
+  },
   stdio: ["ignore", "pipe", "inherit"],
 });
 try {

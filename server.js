@@ -1,3 +1,4 @@
+import { connect, current, withDatabase } from "./postgres.js";
 import { schoolOps, digest, newKey, enrich, ledger } from "./operations.js";
 import express from "express";
 import { DatabaseSync, backup } from "node:sqlite";
@@ -23,25 +24,82 @@ const app = express(),
     return d.toLocaleDateString("sv-SE");
   },
   token = () => randomBytes(20).toString("hex");
-fs.mkdirSync(dir, { recursive: true });
-const db = new DatabaseSync(dir + "/school.db"),
-  run = (s, ...v) => db.prepare(s).run(...v),
+if (hosted && !process.env.DATABASE_URL)
+  throw Error("DATABASE_URL is required on Render");
+const pool = process.env.DATABASE_URL
+  ? await connect(process.env.DATABASE_URL, {
+      email: process.env.OWNER_EMAIL,
+      hash: process.env.OWNER_HASH,
+    })
+  : null;
+if (!pool) fs.mkdirSync(dir, { recursive: true });
+async function readAll(sql, ...args) {
+  return current() ? current().query(sql, ...args) : all(sql, ...args);
+}
+async function readOne(...args) {
+  return (await readAll(...args))[0];
+}
+async function execute(sql, ...args) {
+  return current() ? current().query(sql, ...args) : run(sql, ...args);
+}
+function removeRecords(s, k, id) {
+  if (current()) return current().remove(s, k, id);
+  if (id)
+    return run(
+      "delete from records where school=? and kind=? and id=?",
+      s,
+      k,
+      id,
+    );
+  return run("delete from records where school=? and kind=?", s, k);
+}
+function databaseRoute(handler) {
+  return async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    try {
+      const result = await withDatabase(pool, () => handler(req, res));
+      if (typeof result === "number") return res.sendStatus(result);
+      res.json(result);
+    } catch (error) {
+      res.removeHeader("Set-Cookie");
+      if (error.code === "23505" || error.message.includes("UNIQUE"))
+        return res.status(400).json({ error: "Duplicate entry" });
+      if (
+        pool &&
+        (error.code || /connection|timeout|server closed/i.test(error.message))
+      ) {
+        console.error("Database request failed", error.code || "connection");
+        return res
+          .status(503)
+          .json({ error: "Database unavailable. Please retry." });
+      }
+      res.status(400).json({ error: error.message });
+    }
+  };
+}
+
+const db = pool ? null : new DatabaseSync(dir + "/school.db"),
+  run = (s, ...v) =>
+    current() ? current().pending.push([s, ...v]) : db.prepare(s).run(...v),
   all = (s, ...v) => db.prepare(s).all(...v),
   one = (...args) => all(...args)[0];
-db.exec(`CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY,school INTEGER,kind TEXT,json TEXT);
+db?.exec(`CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY,school INTEGER,kind TEXT,json TEXT);
 CREATE INDEX IF NOT EXISTS scope ON records(school,kind);
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,school INTEGER,email TEXT UNIQUE,hash TEXT,json TEXT);
 CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY,uid INTEGER,expires INTEGER,acting INTEGER)`);
 const records = (s, k) =>
-  all(
-    "select id,json from records where school=? and kind=? order by id desc",
-    s,
-    k,
-  ).map(unpack);
+  current()
+    ? current().records(s, k)
+    : all(
+        "select id,json from records where school=? and kind=? order by id desc",
+        s,
+        k,
+      ).map(unpack);
 function unpack({ json, id, ...rest }) {
   return { ...JSON.parse(json), ...rest, id };
 }
 function save(s, k, { id, ...obj }) {
+  if (current()) return current().save(s, k, { id, ...obj });
   if (id) {
     if (
       !run(
@@ -98,28 +156,20 @@ function school({ email, password, admin, ...info }) {
   return s;
 }
 function transaction(fn) {
-  db.exec("BEGIN");
+  if (current()) return fn();
+  db?.exec("BEGIN");
   try {
     let result = fn();
-    db.exec("COMMIT");
+    db?.exec("COMMIT");
     return result;
   } catch (e) {
-    db.exec("ROLLBACK");
+    db?.exec("ROLLBACK");
     throw e;
   }
 }
-if (!one("select id from users"))
+if (!pool && !one("select id from users"))
   transaction(() => {
     if (process.env.OWNER_EMAIL) {
-      if (hosted) {
-        run(
-          "insert into users(school,email,hash,json) values(0,?,?,?)",
-          process.env.OWNER_EMAIL.trim().toLowerCase(),
-          process.env.OWNER_HASH,
-          JSON.stringify({ name: "Platform Owner", role: "Owner" }),
-        );
-        return;
-      }
       if (!process.env.OWNER_PASSWORD || process.env.OWNER_PASSWORD.length < 12)
         throw Error("Set OWNER_PASSWORD with 12+ characters");
       user(0, process.env.OWNER_EMAIL, process.env.OWNER_PASSWORD, {
@@ -287,11 +337,21 @@ async function snapshot() {
   const path = dir + "/" + day() + ".db";
   if (!fs.existsSync(path)) await backup(db, path);
 }
-snapshot();
-setInterval(snapshot, 3600000).unref();
-app.get("/healthz", (req, res) => {
-  one("select id from users limit 1");
-  res.json({ ok: true });
+if (!pool) {
+  snapshot();
+  setInterval(snapshot, 3600000).unref();
+}
+app.get("/healthz", (req, res) =>
+  res.json({ ok: true, database: pool ? "postgres" : "sqlite" }),
+);
+app.get("/readyz", async (req, res) => {
+  try {
+    if (pool) await pool.query("SELECT id FROM users LIMIT 1");
+    else one("select id from users limit 1");
+    res.json({ ok: true, database: pool ? "postgres" : "sqlite" });
+  } catch {
+    res.status(503).json({ ok: false });
+  }
 });
 app.use(express.static("public"));
 for (let [url, file] of Object.entries({
@@ -315,7 +375,7 @@ function operations(s) {
     put: (k, x) => save(s, k, x),
     today: day(),
     settings: get("settings")[0],
-    remove: (k) => run("delete from records where school=? and kind=?", s, k),
+    remove: (k) => removeRecords(s, k),
   });
 }
 const active = (o) =>
@@ -323,82 +383,102 @@ const active = (o) =>
 app.post(
   "/reader/:school/:device",
   express.json({ limit: "8kb" }),
-  (req, res) => {
-    try {
-      let s = Number(req.params.school),
-        device = records(s, "devices").find(
-          (d) => d.id === Number(req.params.device),
-        );
+  databaseRoute(async (req, res) => {
+    let s = Number(req.params.school);
+    if (current()) {
+      const reader = await readOne(
+        "SELECT payload FROM records WHERE school=? AND id=? AND kind='devices'",
+        s,
+        Number(req.params.device),
+      );
       if (
-        !active(records(0, "schools").find((a) => a.id === s)) ||
-        !device ||
-        device.status !== "Active" ||
-        digest(req.headers.authorization || "") !== device.hash
+        !reader ||
+        reader.payload.hash !== digest(req.headers.authorization || "")
       )
-        return res.sendStatus(403);
-      let data = transaction(() => {
-        let tap = operations(s).tap(req.body, device);
-        save(s, "audit", {
-          date: day(),
-          action: "Reader tap",
-          by: device.name,
-          detail: tap.status,
-        });
-        return tap;
-      });
-      res.json({ status: data.status });
-    } catch {
-      res.sendStatus(400);
+        return 403;
     }
-  },
+    await current()?.load(s, 1);
+    let device = records(s, "devices").find(
+      (d) => d.id === Number(req.params.device),
+    );
+    if (
+      !active(records(0, "schools").find((a) => a.id === s)) ||
+      !device ||
+      device.status !== "Active" ||
+      digest(req.headers.authorization || "") !== device.hash
+    )
+      return 403;
+    let data = transaction(() => {
+      let tap = operations(s).tap(req.body, device);
+      save(s, "audit", {
+        date: day(),
+        action: "Reader tap",
+        by: device.name,
+        detail: tap.status,
+      });
+      return tap;
+    });
+    return { status: data.status };
+  }),
 );
-app.post("/gateway/:school", express.json({ limit: "16kb" }), (req, res) => {
-  let s = Number(req.params.school),
-    { bill, amount, reference, method } = req.body;
-  if (
-    !process.env.GATEWAY_SECRET ||
-    req.headers.authorization !== "Bearer " + process.env.GATEWAY_SECRET ||
-    !active(records(0, "schools").find((o) => o.id === s))
-  )
-    return res.sendStatus(403);
-  if (
-    typeof reference !== "string" ||
-    !reference.trim() ||
-    !Number.isFinite(amount) ||
-    amount <= 0 ||
-    !["JazzCash", "Easypaisa", "1Bill", "Bank"].includes(method)
-  )
-    return res.sendStatus(400);
-  let pays = records(s, "payments");
-  if (pays.some((p) => p.reference === reference))
-    return res.json({ duplicate: true });
-  let fee = ledger(records(s, "fees"), pays, day()).find((f) => f.id === bill);
-  if (!fee || amount > fee.outstanding) return res.sendStatus(409);
-  transaction(() => {
-    save(s, "payments", {
-      bill,
-      student: fee.student,
-      amount,
-      date: day(),
-      reference,
-      method,
-      by: "Gateway",
+app.post(
+  "/gateway/:school",
+  express.json({ limit: "16kb" }),
+  databaseRoute(async (req, res) => {
+    let s = Number(req.params.school),
+      { bill, amount, reference, method } = req.body;
+    if (
+      !process.env.GATEWAY_SECRET ||
+      req.headers.authorization !== "Bearer " + process.env.GATEWAY_SECRET
+    )
+      return 403;
+    await current()?.load(s, 1);
+    if (
+      !process.env.GATEWAY_SECRET ||
+      req.headers.authorization !== "Bearer " + process.env.GATEWAY_SECRET ||
+      !active(records(0, "schools").find((o) => o.id === s))
+    )
+      return 403;
+    if (
+      typeof reference !== "string" ||
+      !reference.trim() ||
+      !Number.isFinite(amount) ||
+      amount <= 0 ||
+      !["JazzCash", "Easypaisa", "1Bill", "Bank"].includes(method)
+    )
+      return 400;
+    let pays = records(s, "payments");
+    if (pays.some((p) => p.reference === reference)) return { duplicate: true };
+    let fee = ledger(records(s, "fees"), pays, day()).find(
+      (f) => f.id === bill,
+    );
+    if (!fee || amount > fee.outstanding) return 409;
+    transaction(() => {
+      save(s, "payments", {
+        bill,
+        student: fee.student,
+        amount,
+        date: day(),
+        reference,
+        method,
+        by: "Gateway",
+      });
+      save(s, "audit", {
+        date: day(),
+        action: "Payment",
+        by: "Gateway",
+        detail: reference,
+      });
     });
-    save(s, "audit", {
-      date: day(),
-      action: "Payment",
-      by: "Gateway",
-      detail: reference,
-    });
-  });
-  res.json({ ok: true });
-});
+    return { ok: true };
+  }),
+);
 const kinds =
   "settings classes students staff attendance fees payments marks notices leaves lessons submissions timetable payroll exams notes".split(
     " ",
   );
 kinds.push(...extra);
-db.exec(
+db?.exec(
   "create table if not exists activeRoles(sid TEXT PRIMARY KEY,role TEXT)",
 );
 function quizResult(key, answer) {
@@ -424,9 +504,10 @@ function quizResult(key, answer) {
   );
 }
 const failures = new Map();
-app.post("/api", express.json({ limit: "14mb" }), async (req, res) => {
-  res.set("Cache-Control", "no-store");
-  try {
+app.post(
+  "/api",
+  express.json({ limit: "14mb" }),
+  databaseRoute(async (req, res) => {
     if (
       !req.is("application/json") ||
       (req.headers.origin &&
@@ -436,15 +517,15 @@ app.post("/api", express.json({ limit: "14mb" }), async (req, res) => {
     let { action, k, data = {}, email, password } = req.body,
       key = req.headers.cookie?.match(/sid=(\w+)/)?.[1] || "";
     if (action === "login") {
-      run("delete from sessions where expires<?", Date.now());
-      run(
+      await execute("delete from sessions where expires<?", Date.now());
+      await execute(
         "delete from activeRoles where sid not in (select key from sessions)",
       );
       email = email.trim().toLowerCase();
       let attempts = failures.get(email) || [];
       attempts = attempts.filter((t) => Date.now() - t < 60000);
       if (attempts.length >= 6) throw Error("Please wait a minute");
-      let row = one("select * from users where email=?", email),
+      let row = await readOne("select * from users where email=?", email),
         [salt, hash] = row?.hash.split(":") || [];
       if (
         !row ||
@@ -458,7 +539,7 @@ app.post("/api", express.json({ limit: "14mb" }), async (req, res) => {
       }
       failures.delete(email);
       key = token();
-      run(
+      await execute(
         "insert into sessions values(?,?,?,0)",
         key,
         row.id,
@@ -471,38 +552,53 @@ app.post("/api", express.json({ limit: "14mb" }), async (req, res) => {
       });
     }
     if (action === "logout") {
-      run("delete from activeRoles where sid=?", key);
-      run("delete from sessions where key=?", key);
-      return res.clearCookie("sid").json({});
+      await execute("delete from activeRoles where sid=?", key);
+      await execute("delete from sessions where key=?", key);
+      res.clearCookie("sid");
+      return {};
     }
-    let row = one(
+    let row = await readOne(
       "select users.id,email,school,json,acting from users join sessions on users.id=uid where key=? and expires>?",
       key,
       Date.now(),
     );
     if (!row)
-      return res.json({
+      return {
         login: true,
         demo:
+          !pool &&
           !!one(
             "select id from users where school=0 and email='owner@demo.pk'",
-          ) && !process.env.OWNER_EMAIL,
-      });
+          ) &&
+          !process.env.OWNER_EMAIL,
+      };
+    const selected = await readOne(
+      "select role from activeRoles where sid=?",
+      key,
+    );
     let me = unpack(row),
       s = me.acting || me.school,
       owner = me.role === "Owner",
       roles = [me.role, ...(me.roles || [])],
       role = me.acting
         ? "Admin"
-        : roles.includes(
-              one("select role from activeRoles where sid=?", key)?.role,
-            )
-          ? one("select role from activeRoles where sid=?", key).role
+        : roles.includes(selected?.role)
+          ? selected.role
           : me.role,
       admin = role === "Admin",
       teacher = role === "Teacher",
       family = ["Student", "Parent"].includes(role),
       finance = role === "Accountant";
+    if (current()) {
+      await current().load(
+        s,
+        action && action !== "login"
+          ? Array.isArray(data)
+            ? data.length || 1
+            : 1
+          : 0,
+      );
+    }
     let get = (k) => records(s, k),
       find = (k, id) => get(k).find((x) => x.id === +id),
       audit = (action, detail) =>
@@ -517,14 +613,18 @@ app.post("/api", express.json({ limit: "14mb" }), async (req, res) => {
       throw Error("Account disabled");
     }
     if (action === "role" && !owner && roles.includes(data.role)) {
-      run("insert or replace into activeRoles values(?,?)", key, data.role);
+      run(
+        "insert into activeRoles values(?,?) on conflict(sid) do update set role=excluded.role",
+        key,
+        data.role,
+      );
       audit("Switched role", data.role);
-      return res.json({ reload: true });
+      return { reload: true };
     }
     if (owner && action === "switch") {
       audit("Support", data.id);
       run("update sessions set acting=? where key=?", data.id, key);
-      return res.json({ reload: true });
+      return { reload: true };
     }
     if (!s && owner) {
       if (action === "save")
@@ -541,18 +641,23 @@ app.post("/api", express.json({ limit: "14mb" }), async (req, res) => {
           else school(data);
           audit("School", data.name);
         });
-      return res.json({
+      return {
         me,
         today: day(),
         platform: get("platform"),
         subscriptions: get("subscriptions"),
         schools: get("schools").map((x) => ({
           ...x,
-          count: records(x.id, "students").length,
-          users: one("select count(*) n from users where school=?", x.id).n,
+          ...(current()
+            ? current().stats.get(x.id) || { count: 0, users: 1 }
+            : {
+                count: records(x.id, "students").length,
+                users: one("select count(*) n from users where school=?", x.id)
+                  .n,
+              }),
         })),
         audit: get("audit"),
-      });
+      };
     }
     let org = records(0, "schools").find((x) => x.id === s);
     if (
@@ -587,6 +692,14 @@ app.post("/api", express.json({ limit: "14mb" }), async (req, res) => {
       action === "erase"
     ) {
       if (!admin) throw Error("Admin required");
+      const account =
+        action === "access"
+          ? await readOne(
+              "select id,json from users where school=? and id=?",
+              s,
+              data.id,
+            )
+          : null;
       transaction(() => {
         if (action === "rollover") {
           ops.rollover(data);
@@ -594,11 +707,6 @@ app.post("/api", express.json({ limit: "14mb" }), async (req, res) => {
         }
         if (action === "tap") scanResult = ops.tap(data);
         if (action === "access") {
-          let account = one(
-            "select id,json from users where school=? and id=?",
-            s,
-            data.id,
-          );
           if (!account || account.id === me.id)
             throw Error("Choose another account");
           let profile = JSON.parse(account.json);
@@ -671,12 +779,7 @@ app.post("/api", express.json({ limit: "14mb" }), async (req, res) => {
             get("submissions").some((x) => x.lesson === data.id)
           )
             throw Error("Lesson contains submitted work");
-          run(
-            "delete from records where school=? and kind=? and id=?",
-            s,
-            k,
-            data.id,
-          );
+          removeRecords(s, k, data.id);
         }
         audit(
           action + " " + (k || ""),
@@ -1268,20 +1371,15 @@ app.post("/api", express.json({ limit: "14mb" }), async (req, res) => {
         teacherName: staff.find((a) => a.id === x.teacher)?.name,
       }));
     if (admin) {
-      out.users = all("select id,email,json from users where school=?", s).map(
-        unpack,
-      );
+      await current()?.flush();
+      out.users = (
+        await readAll("select id,email,json from users where school=?", s)
+      ).map(unpack);
       out.audit = get("audit");
     }
-    res.json(out);
-  } catch (e) {
-    res.status(400).json({
-      error: e.message.includes("UNIQUE")
-        ? "Email already registered"
-        : e.message,
-    });
-  }
-});
+    return out;
+  }),
+);
 app.get("/qr/:id", async (req, res) =>
   res.type("png").send(await QR.toBuffer(req.params.id.slice(0, 80))),
 );

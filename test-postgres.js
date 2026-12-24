@@ -140,6 +140,45 @@ try {
     email: "teacher@example.test",
     password,
   });
+  const changeStaff = (actor, profile, operation) =>
+    actor.call({
+      action: "staffChange",
+      data: { id: profile.id, name: profile.name, operation },
+    });
+  const teacherClient = client();
+  await teacherClient.login("teacher@example.test");
+  await assert.rejects(
+    changeStaff(teacherClient, staff, "delete"),
+    /Admin required/,
+  );
+  await assert.rejects(changeStaff(other, staff, "delete"), /record changed/);
+  await assert.rejects(
+    changeStaff(admin, staff, "delete"),
+    /classes.*user accounts/,
+  );
+  const inactive = await changeStaff(admin, staff, "deactivate");
+  assert(inactive.staff.find((p) => p.id === staff.id).inactive);
+  assert((await teacherClient.call()).login);
+  await assert.rejects(teacherClient.login("teacher@example.test"), /disabled/);
+  await assert.rejects(admin.save("staff", staff), /Reactivate/);
+  await assert.rejects(
+    admin.save("classes", { teacher: staff.id, name: "Invalid" }),
+    /active teacher/,
+  );
+  await assert.rejects(
+    admin.save("attendance", {
+      subject: "Staff",
+      date: info.today,
+      entries: { [staff.id]: "Present" },
+    }),
+    /roster/,
+  );
+  const spare = (
+    await admin.save("staff", { name: "Duplicate record", job: "Clerk" })
+  ).staff[0];
+  const removed = await changeStaff(admin, spare, "delete");
+  assert(!removed.staff.some((p) => p.id === spare.id));
+  assert(removed.audit.some((x) => x.action === "Deleted staff"));
   let evt = (
     await admin.save("events", { title: "School day", date: info.today })
   ).events[0];
@@ -147,6 +186,9 @@ try {
   await stop();
   await start();
   let restored = await admin.call();
+  assert(restored.staff.find((p) => p.id === staff.id).inactive);
+  assert(!restored.staff.some((p) => p.id === spare.id));
+  await changeStaff(admin, staff, "reactivate");
   assert.equal(restored.students.length, 30);
   assert.equal(restored.events.length, 0);
   assert.equal(restored.attendance[0].entries[student], "Present");

@@ -1,5 +1,12 @@
 import { connect, current, withDatabase } from "./postgres.js";
-import { schoolOps, digest, newKey, enrich, ledger } from "./operations.js";
+import {
+  schoolOps,
+  staffDependencies,
+  digest,
+  newKey,
+  enrich,
+  ledger,
+} from "./operations.js";
 import express from "express";
 import { DatabaseSync, backup } from "node:sqlite";
 import { scryptSync, randomBytes, timingSafeEqual } from "node:crypto";
@@ -608,7 +615,7 @@ app.post(
           action,
           detail,
         });
-    if (me.disabled) {
+    if (me.disabled || (me.person && find("staff", me.person)?.inactive)) {
       run("delete from sessions where uid=?", me.id);
       throw Error("Account disabled");
     }
@@ -670,6 +677,53 @@ app.post(
       students = get("students"),
       staff = get("staff"),
       settings = get("settings")[0];
+    const activeStaff = (id) => staff.some((p) => p.id === id && !p.inactive);
+    if (action === "staffChange") {
+      if (!admin) throw Error("Admin required");
+      const { id, operation, name } = data;
+      if (
+        !Number.isSafeInteger(id) ||
+        !["deactivate", "reactivate", "delete"].includes(operation)
+      )
+        throw Error("Invalid staff action");
+      const linked = (
+        await readAll("select id,json from users where school=?", s)
+      )
+        .map(unpack)
+        .filter((u) => Number(u.person) === id);
+      transaction(() => {
+        const person = find("staff", id);
+        if (!person || person.name !== name)
+          throw Error("Staff record changed. Refresh and try again.");
+        if (linked.some((u) => u.id === me.id))
+          throw Error("You cannot remove your own staff profile.");
+        if (operation === "delete") {
+          const links = staffDependencies(get, id, linked);
+          if (links.length)
+            throw Error(
+              "Cannot delete. Linked records: " + links.join(", ") + ".",
+            );
+          removeRecords(s, "staff", id);
+        } else {
+          const inactive = operation === "deactivate";
+          if (!!person.inactive === inactive)
+            throw Error("Status already changed. Refresh the staff list.");
+          save(s, "staff", { ...person, inactive });
+          if (inactive) {
+            for (const u of linked)
+              run("delete from sessions where uid=?", u.id);
+          }
+        }
+        audit(
+          {
+            deactivate: "Deactivated staff",
+            reactivate: "Reactivated staff",
+            delete: "Deleted staff",
+          }[operation],
+          "#" + id + " " + person.name,
+        );
+      });
+    }
     let ops = operations(s),
       onceKey,
       scanResult;
@@ -899,8 +953,8 @@ app.post(
         if (!may(k, "view")) throw Error("Access denied");
         if (k === "users" && admin) {
           if (
-            ["Teacher", "Staff"].includes(data.role) &&
-            !staff.some((x) => x.id === data.person)
+            (data.person || ["Teacher", "Staff"].includes(data.role)) &&
+            !activeStaff(data.person)
           )
             throw Error("Choose a staff member");
           if (
@@ -971,6 +1025,36 @@ app.post(
           if (["archives", "gate", "taps", "messages"].includes(k))
             throw Error("System records are read only");
           let old = x.id && find(k, x.id);
+          if (k === "staff") {
+            if (old?.inactive)
+              throw Error("Reactivate this staff member before editing.");
+            delete x.balance;
+            delete x.inactive;
+          }
+          if (["classes", "timetable"].includes(k)) {
+            for (const field of ["teacher", "substitute"]) {
+              if (
+                x[field] &&
+                x[field] !== old?.[field] &&
+                !activeStaff(x[field])
+              )
+                throw Error("Choose an active teacher");
+            }
+          }
+          if (
+            ["leaves", "payroll"].includes(k) &&
+            admin &&
+            (!old || x.person !== old.person) &&
+            !activeStaff(x.person)
+          )
+            throw Error("Choose an active staff member");
+          if (
+            k === "cards" &&
+            !old &&
+            !activeStaff(x.person) &&
+            !ids.includes(x.person)
+          )
+            throw Error("Choose an active card holder");
           if (
             k === "marks" &&
             x.id &&
@@ -1096,7 +1180,10 @@ app.post(
               )
             )
               throw Error("Subject not assigned");
-            let roster = x.subject === "Staff" ? staff.map((p) => p.id) : ids;
+            let roster =
+              x.subject === "Staff"
+                ? staff.filter((p) => !p.inactive).map((p) => p.id)
+                : ids;
             if (
               !admin &&
               (x.subject === "Staff" || x.date < day(-settings.lock))

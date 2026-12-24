@@ -98,6 +98,33 @@ export function enrich(rows, exams, settings) {
   }
   return data;
 }
+export function staffDependencies(get, id, accounts) {
+  const checks = {
+    classes: (row) => Number(row.teacher) === id,
+    timetable: (row) =>
+      Number(row.teacher) === id || Number(row.substitute) === id,
+    attendance: (row) =>
+      row.subject === "Staff" && Object.hasOwn(row.entries, id),
+    leaves: (row) => Number(row.person) === id,
+    payroll: (row) => Number(row.person) === id,
+    cards: (row) => Number(row.person) === id,
+    gate: (row) => Number(row.person) === id,
+    taps: (row) => Number(row.person) === id,
+  };
+  const links = Object.entries(checks)
+    .filter(([kind, matches]) => get(kind).some(matches))
+    .map(([kind]) => kind);
+  if (accounts.length) links.push("user accounts");
+  if (
+    get("archives").some((year) =>
+      Object.entries(checks).some(([kind, matches]) =>
+        year[kind]?.some(matches),
+      ),
+    )
+  )
+    links.push("academic archives");
+  return links;
+}
 export function schoolOps({ get, put, today, settings, remove }) {
   const calendar = () =>
     get("events")
@@ -212,7 +239,12 @@ export function schoolOps({ get, put, today, settings, remove }) {
     let person = card?.person,
       student = get("students").find((p) => p.id === person),
       subject = student ? "Daily" : "Staff";
-    if (student && student.status !== "Active") person = null;
+    if (
+      student
+        ? student.status !== "Active"
+        : !get("staff").some((p) => p.id === person && !p.inactive)
+    )
+      person = null;
     let taps = get("taps").filter((t) => t.date === date && t.uid === uid);
     if (
       taps.some((t) => Math.abs(+time - t.at) < (settings.window || 90) * 1000)

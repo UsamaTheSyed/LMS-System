@@ -140,7 +140,8 @@ const t = (x) => (ur ? tr[x] || x : x),
   family = () => ["Student", "Parent"].includes(D.me.role),
   classes = () => list("classes").slice().reverse(),
   pupils = () => list("students").filter((x) => x.status === "Active"),
-  teachers = () => list("staff").filter((x) => x.job === "Teacher"),
+  activeStaff = () => list("staff").filter((x) => !x.inactive),
+  teachers = () => activeStaff().filter((x) => x.job === "Teacher"),
   payments = () => list("payments").filter((x) => !x.reversed),
   balance = (x) => x.outstanding ?? x.amount - (D.paidTotals?.get(x.id) || 0),
   state = (x) =>
@@ -485,7 +486,7 @@ function dashboard() {
         "users",
         "staff",
         "blue",
-        list("staff").length + " " + t("Teachers & Staff"),
+        activeStaff().length + " " + t("Teachers & Staff"),
       ],
       [
         "Attendance Today",
@@ -662,7 +663,8 @@ function donut() {
   return `<div class=donutbox><div class=ring style="background:${total ? "conic-gradient(#0ba784 0 " + p + "%,#ffb649 " + p + "% " + q + "%,#f57575 " + q + "% 100%)" : "#eee"}"><div><strong>${Math.round(p)}%</strong>${t("Paid")}</div></div><div class=legend>${[paid, due, total - paid - due].map((v, i) => '<div><span><b style="background:' + ["#0ba784", "#ffb649", "#f57575"][i] + '"></b>' + t(["Paid", "Pending", "Overdue"][i]) + "</span><strong>" + money(v) + "</strong></div>").join("")}</div></div>`;
 }
 
-const pairs = (k) => list(k).map((x) => [x.id, x.name]),
+const pairs = (k) =>
+    (k === "staff" ? activeStaff() : list(k)).map((x) => [x.id, x.name]),
   classOpts = () => classes().map((x) => [x.id, x.name]),
   statuses = ["Present", "Absent", "Late", "Leave", "Half day", "Early leave"];
 function schema(k) {
@@ -931,6 +933,15 @@ function form(title, fields, x, done) {
 }
 function edit(k, x = {}) {
   let fields = schema(k);
+  // Keep historical assignments visible without making inactive people selectable on new records.
+  for (const field of ["person", "teacher", "substitute"]) {
+    const assigned = get("staff", x[field]);
+    if (fields[field] && assigned.inactive)
+      fields[field][1].push([
+        assigned.id,
+        assigned.name + " · " + t("Inactive"),
+      ]);
+  }
   if (k === "staff" && !x.id) x.quota = 18;
   if (k === "schools" && !x.id)
     Object.assign(x, {
@@ -1054,6 +1065,14 @@ function manage() {
           },
         )
       : "";
+  if (k === "staff" && admin()) {
+    filters = select(["Active", "Inactive", "All"], filter || "Active", (v) => {
+      filter = v;
+      render();
+    });
+    if (filter !== "All")
+      rows = rows.filter((x) => !!x.inactive === (filter === "Inactive"));
+  }
   if (k === "students")
     rows = rows.filter(
       (x) =>
@@ -1080,7 +1099,13 @@ function manage() {
               " " +
               badge(Date.now() - v < 300000 ? "Online" : "Offline")
           : "—";
-      if (key === "name") return person(v);
+      if (key === "name")
+        return (
+          person(v) +
+          (k === "staff" && x.inactive
+            ? ' <span class="badge gold">' + t("Inactive") + "</span>"
+            : "")
+        );
       if (key === "status") return badge(v);
       if (key === "strength")
         return pupils().filter((a) => a.group === x.id).length;
@@ -1132,6 +1157,7 @@ function manage() {
           )
         : "") +
       (can(k) &&
+      !(k === "staff" && x.inactive) &&
       !["users", "audit", "messages", "cards", "credits"].includes(k) &&
       (k !== "leaves" || admin())
         ? btn("", "pencil", () => edit(k, x))
@@ -1428,7 +1454,7 @@ function attendance() {
     sub = staff ? "Staff" : subject,
     a = att(date, sub),
     rows = staff
-      ? list("staff")
+      ? activeStaff()
       : pupils().filter((p) => !group || p.group == group);
   return (
     "<section class=card><div class=bar>" +

@@ -356,7 +356,74 @@ function access(x) {
       ),
   );
 }
+Object.assign(tr, {
+  Inactive: "غیر فعال",
+  Deactivate: "غیر فعال کریں",
+  Reactivate: "بحال کریں",
+  Delete: "حذف کریں",
+  "Permanently delete": "مستقل حذف کریں",
+});
+function confirmStaffChange(x, operation) {
+  const deleting = operation === "delete";
+  const title = t(
+    deleting
+      ? "Permanently delete"
+      : operation === "deactivate"
+        ? "Deactivate"
+        : "Reactivate",
+  );
+  const explanation = {
+    delete: ur
+      ? "یہ عمل واپس نہیں ہو سکتا۔ منسلک ریکارڈ کی صورت میں حذف نہیں ہوگا۔"
+      : "This cannot be undone. Only staff without linked records can be permanently deleted.",
+    deactivate: ur
+      ? "لاگ ان، کارڈ حاضری اور خودکار تنخواہ بند ہو جائیں گے۔ سابقہ ریکارڈ اور جماعتیں برقرار رہیں گی۔"
+      : "This removes them from active lists, new attendance and automatic payroll. Linked accounts will be signed out and blocked. History and existing class assignments stay in place.",
+    reactivate: ur
+      ? "عملے کا رکن فعال فہرست میں واپس آ جائے گا۔ الگ سے بند اکاؤنٹ بند رہے گا۔"
+      : "Return this person to active staff, attendance and payroll. Separately disabled accounts will stay disabled.",
+  };
+  popup(
+    title + " · " + x.name,
+    "<p>" +
+      esc(explanation[operation]) +
+      "</p><div class=actions>" +
+      btn("Cancel", "", () => modal.close()) +
+      btn(
+        title,
+        deleting ? "trash-2" : "check",
+        async (button) => {
+          button.disabled = true;
+          try {
+            await submit({
+              action: "staffChange",
+              data: { id: x.id, name: x.name, operation },
+            });
+          } catch (error) {
+            button.disabled = false;
+            msg(error.message);
+          }
+        },
+        deleting ? "staff-danger" : "primary",
+      ) +
+      "</div>",
+  );
+}
 function rowButtons(k, x) {
+  if (k === "staff" && admin())
+    return (
+      btn(
+        x.inactive ? "Reactivate" : "Deactivate",
+        x.inactive ? "user-check" : "user-minus",
+        () => confirmStaffChange(x, x.inactive ? "reactivate" : "deactivate"),
+      ) +
+      btn(
+        "Delete",
+        "trash-2",
+        () => confirmStaffChange(x, "delete"),
+        "staff-delete",
+      )
+    );
   if (k === "users" && x.id !== D.me.id)
     return btn("Access", "shield", () => access(x));
   if (k === "schools")
@@ -455,7 +522,7 @@ function extraButtons(k) {
   if (k === "payroll")
     return btn("Monthly salary", "calculator", () =>
       form("Monthly salary", { month: ["Month", "month"] }, {}, ({ month }) => {
-        let batch = list("staff")
+        let batch = activeStaff()
           .filter(
             (p) =>
               !list("payroll").some(
@@ -1255,7 +1322,7 @@ async function importRows(k) {
                 err = "Check student, amount or ISO dates";
             }
             if (k === "cards") {
-              x.person = [...pupils(), ...list("staff")].find(
+              x.person = [...pupils(), ...activeStaff()].find(
                 (p) => (p.admission || p.email) === x.admissionOrStaffEmail,
               )?.id;
               id = x.uid.toUpperCase();

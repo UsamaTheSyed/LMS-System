@@ -963,3 +963,22 @@ progress {
   accent-color: var(--green);
   max-width: 50%;
 }
+button.staff-delete {
+  color: #b42331;
+  border-color: #f4cdd2;
+}
+button.staff-delete:hover {
+  background: #fff1f2;
+}
+button.staff-danger {
+  background: #b42331;
+  color: white;
+  border-color: #b42331;
+}
+button.staff-danger:hover {
+  background: #951c29;
+}
+td:has(.staff-delete) {
+  max-width: none;
+  overflow: visible;
+}

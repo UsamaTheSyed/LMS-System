@@ -252,6 +252,7 @@ try {
     "Passed tenant, role, attendance, fee, marks, quiz and backup checks",
   );
   if (process.env.UI) {
+    await admin("staff", { name: "Temporary Clerk", job: "Clerk" });
     const { chromium } = await import("@playwright/test");
     const b = await chromium.launch({ channel: "chrome" });
     try {
@@ -262,6 +263,40 @@ try {
       const click = (name) =>
         p.getByRole("button", { name, exact: true }).first().click();
       await p.goto("http://127.0.0.1:" + port);
+      await click("Teachers & Staff");
+      const clerk = p
+        .locator("article tbody tr")
+        .filter({ hasText: "Temporary Clerk" });
+      const dialogButton = (name) =>
+        p.locator("dialog").getByRole("button", { name, exact: true }).click();
+      await clerk.getByText("Deactivate").click();
+      await dialogButton("Deactivate");
+      await clerk.waitFor({ state: "hidden" });
+      await p.locator("article select").selectOption("Inactive");
+      await clerk.getByText("Reactivate").click();
+      await dialogButton("Reactivate");
+      await clerk.waitFor({ state: "hidden" });
+      await p.locator("article select").selectOption("Active");
+      await clerk.getByText("Delete").click();
+      await dialogButton("Cancel");
+      await clerk.getByText("Delete").click();
+      await dialogButton("Permanently delete");
+      await clerk.waitFor({ state: "hidden" });
+      await p
+        .locator("article tbody tr")
+        .filter({ hasText: "Ahmed Ali" })
+        .first()
+        .getByText("Delete")
+        .click();
+      await dialogButton("Permanently delete");
+      await p
+        .locator("dialog output")
+        .filter({ hasText: "Linked records" })
+        .waitFor();
+      await dialogButton("Cancel");
+      console.log(
+        "Staff deactivation, reactivation, confirmation and deletion checks passed",
+      );
       await click("Students");
       await click("Add student");
       for (let [key, value] of Object.entries({

@@ -1,3 +1,4 @@
+import { schoolOps, digest, newKey, enrich, ledger } from "./operations.js";
 import express from "express";
 import { DatabaseSync, backup } from "node:sqlite";
 import { scryptSync, randomBytes, timingSafeEqual } from "node:crypto";
@@ -5,7 +6,11 @@ import fs from "node:fs";
 import QR from "qrcode";
 process.env.TZ = "Asia/Karachi";
 const hosted = process.env.RENDER === "true";
-if (hosted && (!process.env.OWNER_EMAIL || !process.env.OWNER_HASH?.match(/^[a-f0-9]{40}:[a-f0-9]{128}$/))) {
+if (
+  hosted &&
+  (!process.env.OWNER_EMAIL ||
+    !process.env.OWNER_HASH?.match(/^[a-f0-9]{40}:[a-f0-9]{128}$/))
+) {
   throw Error("Set OWNER_EMAIL and OWNER_HASH before deploying");
 }
 const app = express(),
@@ -107,9 +112,12 @@ if (!one("select id from users"))
   transaction(() => {
     if (process.env.OWNER_EMAIL) {
       if (hosted) {
-        run("insert into users(school,email,hash,json) values(0,?,?,?)",
-          process.env.OWNER_EMAIL.trim().toLowerCase(), process.env.OWNER_HASH,
-          JSON.stringify({name:"Platform Owner",role:"Owner"}));
+        run(
+          "insert into users(school,email,hash,json) values(0,?,?,?)",
+          process.env.OWNER_EMAIL.trim().toLowerCase(),
+          process.env.OWNER_HASH,
+          JSON.stringify({ name: "Platform Owner", role: "Owner" }),
+        );
         return;
       }
       if (!process.env.OWNER_PASSWORD || process.env.OWNER_PASSWORD.length < 12)
@@ -281,9 +289,9 @@ async function snapshot() {
 }
 snapshot();
 setInterval(snapshot, 3600000).unref();
-app.get("/healthz", (req,res) => {
+app.get("/healthz", (req, res) => {
   one("select id from users limit 1");
-  res.json({ok:true});
+  res.json({ ok: true });
 });
 app.use(express.static("public"));
 for (let [url, file] of Object.entries({
@@ -295,12 +303,128 @@ for (let [url, file] of Object.entries({
   app.get("/" + url, (req, res) =>
     res.sendFile(file, { root: "node_modules" }),
   );
+
+const extra =
+  "campuses events cards devices taps gate archives structures credits reminders templates messages".split(
+    " ",
+  );
+function operations(s) {
+  const get = (k) => records(s, k);
+  return schoolOps({
+    get,
+    put: (k, x) => save(s, k, x),
+    today: day(),
+    settings: get("settings")[0],
+    remove: (k) => run("delete from records where school=? and kind=?", s, k),
+  });
+}
+const active = (o) =>
+  o && !["Suspended", "Expired"].includes(o.status) && o.expiry >= day();
+app.post(
+  "/reader/:school/:device",
+  express.json({ limit: "8kb" }),
+  (req, res) => {
+    try {
+      let s = Number(req.params.school),
+        device = records(s, "devices").find(
+          (d) => d.id === Number(req.params.device),
+        );
+      if (
+        !active(records(0, "schools").find((a) => a.id === s)) ||
+        !device ||
+        device.status !== "Active" ||
+        digest(req.headers.authorization || "") !== device.hash
+      )
+        return res.sendStatus(403);
+      let data = transaction(() => {
+        let tap = operations(s).tap(req.body, device);
+        save(s, "audit", {
+          date: day(),
+          action: "Reader tap",
+          by: device.name,
+          detail: tap.status,
+        });
+        return tap;
+      });
+      res.json({ status: data.status });
+    } catch {
+      res.sendStatus(400);
+    }
+  },
+);
+app.post("/gateway/:school", express.json({ limit: "16kb" }), (req, res) => {
+  let s = Number(req.params.school),
+    { bill, amount, reference, method } = req.body;
+  if (
+    !process.env.GATEWAY_SECRET ||
+    req.headers.authorization !== "Bearer " + process.env.GATEWAY_SECRET ||
+    !active(records(0, "schools").find((o) => o.id === s))
+  )
+    return res.sendStatus(403);
+  if (
+    typeof reference !== "string" ||
+    !reference.trim() ||
+    !Number.isFinite(amount) ||
+    amount <= 0 ||
+    !["JazzCash", "Easypaisa", "1Bill", "Bank"].includes(method)
+  )
+    return res.sendStatus(400);
+  let pays = records(s, "payments");
+  if (pays.some((p) => p.reference === reference))
+    return res.json({ duplicate: true });
+  let fee = ledger(records(s, "fees"), pays, day()).find((f) => f.id === bill);
+  if (!fee || amount > fee.outstanding) return res.sendStatus(409);
+  transaction(() => {
+    save(s, "payments", {
+      bill,
+      student: fee.student,
+      amount,
+      date: day(),
+      reference,
+      method,
+      by: "Gateway",
+    });
+    save(s, "audit", {
+      date: day(),
+      action: "Payment",
+      by: "Gateway",
+      detail: reference,
+    });
+  });
+  res.json({ ok: true });
+});
 const kinds =
   "settings classes students staff attendance fees payments marks notices leaves lessons submissions timetable payroll exams notes".split(
     " ",
   );
+kinds.push(...extra);
+db.exec(
+  "create table if not exists activeRoles(sid TEXT PRIMARY KEY,role TEXT)",
+);
+function quizResult(key, answer) {
+  const lines = (s) =>
+    String(s)
+      .trim()
+      .toLowerCase()
+      .split(/\r?\n/)
+      .map((a) => a.trim());
+  let solution = lines(key),
+    answers = lines(answer),
+    correct = solution.filter((a, i) => a && answers[i] === a).length;
+  return (
+    (correct === solution.length
+      ? "Correct"
+      : correct
+        ? "Partial"
+        : "Incorrect") +
+    " • " +
+    correct +
+    "/" +
+    solution.length
+  );
+}
 const failures = new Map();
-app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
+app.post("/api", express.json({ limit: "14mb" }), async (req, res) => {
   res.set("Cache-Control", "no-store");
   try {
     if (
@@ -312,6 +436,10 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
     let { action, k, data = {}, email, password } = req.body,
       key = req.headers.cookie?.match(/sid=(\w+)/)?.[1] || "";
     if (action === "login") {
+      run("delete from sessions where expires<?", Date.now());
+      run(
+        "delete from activeRoles where sid not in (select key from sessions)",
+      );
       email = email.trim().toLowerCase();
       let attempts = failures.get(email) || [];
       attempts = attempts.filter((t) => Date.now() - t < 60000);
@@ -336,9 +464,14 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
         row.id,
         Date.now() + 43200000,
       );
-      res.cookie("sid", key, { httpOnly: true, sameSite: "strict", secure:hosted });
+      res.cookie("sid", key, {
+        httpOnly: true,
+        sameSite: "strict",
+        secure: hosted,
+      });
     }
     if (action === "logout") {
+      run("delete from activeRoles where sid=?", key);
       run("delete from sessions where key=?", key);
       return res.clearCookie("sid").json({});
     }
@@ -358,7 +491,14 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
     let me = unpack(row),
       s = me.acting || me.school,
       owner = me.role === "Owner",
-      role = me.acting ? "Admin" : me.role,
+      roles = [me.role, ...(me.roles || [])],
+      role = me.acting
+        ? "Admin"
+        : roles.includes(
+              one("select role from activeRoles where sid=?", key)?.role,
+            )
+          ? one("select role from activeRoles where sid=?", key).role
+          : me.role,
       admin = role === "Admin",
       teacher = role === "Teacher",
       family = ["Student", "Parent"].includes(role),
@@ -372,6 +512,15 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
           action,
           detail,
         });
+    if (me.disabled) {
+      run("delete from sessions where uid=?", me.id);
+      throw Error("Account disabled");
+    }
+    if (action === "role" && !owner && roles.includes(data.role)) {
+      run("insert or replace into activeRoles values(?,?)", key, data.role);
+      audit("Switched role", data.role);
+      return res.json({ reload: true });
+    }
     if (owner && action === "switch") {
       audit("Support", data.id);
       run("update sessions set acting=? where key=?", data.id, key);
@@ -380,6 +529,13 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
     if (!s && owner) {
       if (action === "save")
         transaction(() => {
+          if (k === "subscriptions" || k === "platform") {
+            if (k === "subscriptions" && !find("schools", data.schoolId))
+              throw Error("School unavailable");
+            save(0, k, data);
+            audit(k, data.name || data.amount);
+            return;
+          }
           if (k !== "schools") throw Error("Invalid module");
           if (data.id) save(0, "schools", data);
           else school(data);
@@ -387,6 +543,9 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
         });
       return res.json({
         me,
+        today: day(),
+        platform: get("platform"),
+        subscriptions: get("subscriptions"),
         schools: get("schools").map((x) => ({
           ...x,
           count: records(x.id, "students").length,
@@ -406,13 +565,191 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
       students = get("students"),
       staff = get("staff"),
       settings = get("settings")[0];
+    let ops = operations(s),
+      onceKey,
+      scanResult;
+    if (
+      req.body.scope &&
+      req.body.scope !==
+        ["pending", me.school, me.acting, me.id, role, settings.session].join(
+          ":",
+        )
+    )
+      throw Error("Queued record belongs to a different session");
+    let restrictions = admin ? {} : me.restrictions || {};
+    let may = (module, op) =>
+      !restrictions[module]?.includes(op) &&
+      !restrictions[module]?.includes("view");
+    if (
+      action === "rollover" ||
+      action === "tap" ||
+      action === "access" ||
+      action === "erase"
+    ) {
+      if (!admin) throw Error("Admin required");
+      transaction(() => {
+        if (action === "rollover") {
+          ops.rollover(data);
+          settings = get("settings")[0];
+        }
+        if (action === "tap") scanResult = ops.tap(data);
+        if (action === "access") {
+          let account = one(
+            "select id,json from users where school=? and id=?",
+            s,
+            data.id,
+          );
+          if (!account || account.id === me.id)
+            throw Error("Choose another account");
+          let profile = JSON.parse(account.json);
+          let roles = data.roles || [];
+          if (
+            roles.some(
+              (r) =>
+                ![
+                  "Admin",
+                  "Accountant",
+                  "Teacher",
+                  "Staff",
+                  "Parent",
+                  "Student",
+                ].includes(r),
+            )
+          )
+            throw Error("Invalid role");
+          if (
+            roles.some((r) => ["Teacher", "Staff"].includes(r)) &&
+            !staff.some((a) => a.id === profile.person)
+          )
+            throw Error("Staff link required");
+          if (roles.includes("Student") && profile.children?.length !== 1)
+            throw Error("Student account requires exactly one child");
+          if (
+            roles.some((r) => ["Student", "Parent"].includes(r)) &&
+            !profile.children?.length
+          )
+            throw Error("Student link required");
+          run(
+            "update users set json=? where id=?",
+            JSON.stringify({
+              ...profile,
+              roles,
+              disabled: !!data.disabled,
+              restrictions: data.restrictions || {},
+            }),
+            data.id,
+          );
+          if (data.password) {
+            if (data.password.length < 8)
+              throw Error("Use at least 8 characters");
+            let salt = token();
+            run(
+              "update users set hash=? where id=?",
+              salt + ":" + scryptSync(data.password, salt, 64).toString("hex"),
+              data.id,
+            );
+          }
+          run("delete from sessions where uid=?", data.id);
+        }
+        if (action === "erase") {
+          if (
+            ![
+              "events",
+              "notices",
+              "timetable",
+              "structures",
+              "templates",
+              "notes",
+              "lessons",
+              "exams",
+            ].includes(k) ||
+            !find(k, data.id)
+          )
+            throw Error("Deletion restricted");
+          if (
+            k === "lessons" &&
+            get("submissions").some((x) => x.lesson === data.id)
+          )
+            throw Error("Lesson contains submitted work");
+          run(
+            "delete from records where school=? and kind=? and id=?",
+            s,
+            k,
+            data.id,
+          );
+        }
+        audit(
+          action + " " + (k || ""),
+          data.session || data.id || scanResult?.status,
+        );
+      });
+    }
+    if (action === "send") {
+      if (
+        !admin ||
+        !process.env.MESSAGE_URL?.startsWith("https://") ||
+        !process.env.MESSAGE_TOKEN
+      )
+        throw Error("Configure the messaging connector first");
+      let recipients = students.filter(
+        (p) => data.ids.includes(p.id) && p.phone,
+      );
+      if (
+        !recipients.length ||
+        !data.message ||
+        !["WhatsApp", "SMS"].includes(data.channel)
+      )
+        throw Error("Select recipients and a message");
+      let payload = recipients.map((p) => ({
+        to: p.phone,
+        text: data.message
+          .replaceAll("{name}", p.name)
+          .replaceAll("{school}", settings.name),
+      }));
+      let log = {
+        date: day(),
+        channel: data.channel,
+        count: payload.length,
+        message: data.message,
+        status: "Pending",
+        ids: data.ids,
+      };
+      let id = save(s, "messages", log);
+      try {
+        let response = await fetch(process.env.MESSAGE_URL, {
+          method: "POST",
+          redirect: "error",
+          headers: {
+            Authorization: "Bearer " + process.env.MESSAGE_TOKEN,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            school: s,
+            channel: data.channel,
+            messages: payload,
+          }),
+          signal: AbortSignal.timeout(15000),
+        });
+        log.status = response.ok ? "Accepted" : "Rejected";
+      } catch {
+        log.status = "Unconfirmed";
+      }
+      save(s, "messages", { ...log, id });
+      audit("Message batch", id);
+    }
+    let schedule = get("timetable");
+    let teaches = (group, subject) =>
+      classes.some((c) => c.id === group && c.teacher === me.person) ||
+      schedule.some(
+        (t) =>
+          t.group === group &&
+          (t.teacher === me.person || t.substitute === me.person) &&
+          (!subject || t.subject === subject),
+      );
     let groups = classes
       .filter((c) =>
         teacher
-          ? c.teacher === me.person ||
-            get("timetable").some(
-              (t) => t.teacher === me.person && t.group === c.id,
-            )
+          ? teaches(c.id)
           : family
             ? students.some(
                 (x) => x.group === c.id && me.children.includes(x.id),
@@ -448,8 +785,15 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
               "timetable",
               ...(family ? ["fees", "payments"] : ["staff", "leaves", "notes"]),
             ];
+    if (!admin)
+      allowed = [
+        ...allowed,
+        "events",
+        ...(finance ? ["structures", "credits"] : []),
+      ].filter((t) => may(t, "view"));
     if (action === "save")
       transaction(() => {
+        if (!may(k, "view")) throw Error("Access denied");
         if (k === "users" && admin) {
           if (
             ["Teacher", "Staff"].includes(data.role) &&
@@ -484,7 +828,8 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
           !kinds.includes(k) ||
           !(
             admin ||
-            (finance && ["fees", "payments"].includes(k)) ||
+            (finance &&
+              ["fees", "payments", "credits", "structures"].includes(k)) ||
             (teacher &&
               [
                 "attendance",
@@ -520,7 +865,79 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
             )
           )
             throw Error("Salary already generated");
+          if (["archives", "gate", "taps", "messages"].includes(k))
+            throw Error("System records are read only");
           let old = x.id && find(k, x.id);
+          if (
+            k === "marks" &&
+            x.id &&
+            (!old ||
+              old.student !== x.student ||
+              old.subject !== x.subject ||
+              old.exam !== x.exam)
+          )
+            throw Error("Cannot move marks");
+          if (!may(k, old ? "edit" : "add")) throw Error("Access denied");
+          if (k === "submissions" && teacher && old && x.lesson !== old.lesson)
+            throw Error("Cannot change assignment");
+          if (
+            teacher &&
+            ["marks", "lessons"].includes(k) &&
+            (!teaches(x.group, x.subject) ||
+              (old && !teaches(old.group, old.subject)))
+          )
+            throw Error("Subject not assigned");
+          if (k === "cards") x = ops.assign(x);
+          if (k === "devices") {
+            if (!old || x.rotate) {
+              onceKey = newKey();
+              x.hash = digest("Bearer " + onceKey);
+            } else x.hash = old.hash;
+            delete x.rotate;
+          }
+          if (k === "payroll") x = ops.payroll(x);
+          if (
+            k === "leaves" &&
+            (!x.start ||
+              !x.end ||
+              x.start > x.end ||
+              !Number.isFinite(Date.parse(x.end)) ||
+              Date.parse(x.end) - Date.parse(x.start) > 370 * 86400000)
+          )
+            throw Error("Invalid dates");
+          if (
+            k === "leaves" &&
+            admin &&
+            x.status === "Approved" &&
+            get(k).some(
+              (a) =>
+                a.id !== x.id &&
+                a.status === "Approved" &&
+                a.person === x.person &&
+                a.start <= x.end &&
+                x.start <= a.end,
+            )
+          )
+            throw Error("Leave already approved");
+          if (k === "fees") {
+            x.late = Number(settings.late) || 0;
+            x.rule = settings.rule || "Fixed";
+            if (!x.due || !x.month || !x.head)
+              throw Error("Check voucher details");
+          }
+          if (k === "credits") {
+            if (old || !(x.amount > 0) || !ids.includes(x.student))
+              throw Error("Check advance");
+            x.by = me.name;
+            x.date = day();
+          }
+          if (k === "exams" && (x.passing > 100 || !(x.total > 0)))
+            throw Error("Check passing percentage and total");
+          if (
+            k === "settings" &&
+            (x.pass > 100 || x.due < 1 || x.due > 31 || x.start > x.end)
+          )
+            throw Error("Check school defaults");
           if (x.id && !old) throw Error("Unknown record");
           if (
             (x.student && !ids.includes(x.student)) ||
@@ -534,6 +951,10 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
               (old.group && !groups.includes(old.group)))
           )
             throw Error("Access denied");
+          if (k === "timetable" && x.end && x.end <= x.time)
+            throw Error("Check start and end times");
+          if (k === "lessons" && x.type === "Quiz" && !x.solution?.trim())
+            throw Error("Quiz needs an answer key");
           if (k === "students") {
             if (!x.name || !x.group) throw Error("Name and class required");
             if (!old && get(k).length >= org.limit)
@@ -561,6 +982,17 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
               )
             )
               throw Error("Check attendance values");
+            if (
+              teacher &&
+              Object.keys(x.entries).some(
+                (id) =>
+                  !teaches(
+                    students.find((v) => v.id === +id)?.group,
+                    x.subject === "Daily" ? null : x.subject.split(" • ")[0],
+                  ),
+              )
+            )
+              throw Error("Subject not assigned");
             let roster = x.subject === "Staff" ? staff.map((p) => p.id) : ids;
             if (
               !admin &&
@@ -572,6 +1004,7 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
             old = get(k).find(
               (a) => a.date === x.date && a.subject === x.subject,
             );
+            if (old && !may(k, "edit")) throw Error("Attendance locked");
             if (
               old &&
               Object.keys(x.entries).some(
@@ -584,6 +1017,12 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
               ...x,
               id: old?.id,
               entries: { ...old?.entries, ...x.entries },
+              manual: [
+                ...new Set([
+                  ...(old?.manual || []),
+                  ...Object.keys(x.entries).map(Number),
+                ]),
+              ],
             };
           }
           if (k === "marks") {
@@ -605,6 +1044,8 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
                 a.exam === x.exam &&
                 a.subject === x.subject,
             );
+            if (old && !may(k, "edit")) throw Error("Access denied");
+            if (x.outcome && x.outcome !== "Scored") x.score = 0;
             if (!admin && old?.locked) throw Error("Marks locked");
             x.id = old?.id;
             if (!admin) x.locked = false;
@@ -629,7 +1070,25 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
                 throw Error("Reversal reason required");
               x = { ...old, reversed: true, reason: x.reason };
             } else {
-              let fee = find("fees", x.bill);
+              let fee = ledger(get("fees"), get("payments"), day()).find(
+                (a) => a.id === x.bill,
+              );
+              if (x.method === "Advance" && fee) {
+                let credit =
+                  get("credits")
+                    .filter((a) => a.student === fee.student)
+                    .reduce((n, a) => n + a.amount, 0) -
+                  get("payments")
+                    .filter(
+                      (a) =>
+                        !a.reversed &&
+                        a.student === fee.student &&
+                        a.method === "Advance",
+                    )
+                    .reduce((n, a) => n + a.amount, 0);
+                if (x.amount > credit)
+                  throw Error("Insufficient advance credit");
+              }
               if (
                 !fee ||
                 !Number.isFinite(x.amount) ||
@@ -659,8 +1118,12 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
               (a) =>
                 a.id !== x.id &&
                 a.day === x.day &&
-                a.time === x.time &&
-                (a.teacher === x.teacher || a.group === x.group),
+                (a.time === x.time ||
+                  (a.time < (x.end || x.time) && x.time < (a.end || a.time))) &&
+                (a.group === x.group ||
+                  [a.teacher, a.substitute].some(
+                    (i) => i && [x.teacher, x.substitute].includes(i),
+                  )),
             )
           )
             throw Error("Teacher or class already booked");
@@ -673,6 +1136,10 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
             let l = find("lessons", x.lesson);
             if (
               !l ||
+              !students.some(
+                (p) => p.id === x.student && p.group === l.group,
+              ) ||
+              (teacher && !teaches(l.group, l.subject)) ||
               !groups.includes(l.group) ||
               !ids.includes(x.student) ||
               (role === "Student" && old) ||
@@ -695,15 +1162,20 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
                   file: x.file,
                   ...(l.type === "Quiz"
                     ? {
-                        feedback:
-                          String(x.answer).trim().toLowerCase() ===
-                          String(l.solution).trim().toLowerCase()
-                            ? "Correct • 1/1"
-                            : "Incorrect • 0/1",
+                        feedback: quizResult(l.solution, x.answer),
                       }
                     : {}),
                 };
           }
+          if (k === "attendance")
+            audit(
+              "Attendance " + x.date + " " + x.subject,
+              JSON.stringify(
+                Object.entries(x.entries)
+                  .filter(([id, value]) => value !== old?.entries?.[id])
+                  .map(([id, v]) => [id, old?.entries?.[id] || null, v]),
+              ),
+            );
           let id = save(s, k, x);
           audit(
             (old ? "Updated " : "Added ") + k,
@@ -720,9 +1192,30 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
           );
         }
       });
-    let out = { me: { ...me, role }, today: day() };
+    let out = {
+      me: { ...me, role, available: roles },
+      today: day(),
+      scanResult,
+      onceKey,
+      messaging:
+        admin && !!(process.env.MESSAGE_TOKEN && process.env.MESSAGE_URL),
+      gateway: !!process.env.GATEWAY_SECRET,
+    };
     for (let t of allowed) {
       out[t] = get(t);
+      if (t === "devices") out[t] = out[t].map(({ hash, ...x }) => x);
+      if (t === "staff")
+        out[t] = out[t].map((x) => ({ ...x, balance: ops.balance(x) }));
+      if (t === "fees") out[t] = ledger(out[t], get("payments"), day());
+      if (t === "marks") out[t] = enrich(out[t], get("exams"), settings);
+      if (!admin && t === "attendance")
+        out[t] = out[t].map(({ manual, reason, ...x }) => x);
+      if (teacher && ["lessons", "marks", "exams"].includes(t))
+        out[t] = out[t].filter((a) => teaches(a.group, a.subject));
+      if (teacher && t === "submissions")
+        out[t] = out[t].filter((a) =>
+          out.lessons?.some((l) => l.id === a.lesson),
+        );
       if (finance && t === "students")
         out[t] = out[t].map(
           ({
@@ -782,13 +1275,11 @@ app.post("/api", express.json({ limit: "14mb" }), (req, res) => {
     }
     res.json(out);
   } catch (e) {
-    res
-      .status(400)
-      .json({
-        error: e.message.includes("UNIQUE")
-          ? "Email already registered"
-          : e.message,
-      });
+    res.status(400).json({
+      error: e.message.includes("UNIQUE")
+        ? "Email already registered"
+        : e.message,
+    });
   }
 });
 app.get("/qr/:id", async (req, res) =>

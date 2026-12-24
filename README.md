@@ -1,6 +1,6 @@
 # EduCore
 
-A local school management and learning MVP for Pakistani schools. Node.js 24, Express, SQLite, plain browser JavaScript and local fonts. The server binds to 127.0.0.1. No hosted service is included.
+A local school management and learning MVP for Pakistani schools. Node.js 24, Express, SQLite, browser JavaScript and local fonts. The local server binds to 127.0.0.1. Render uses its assigned public port.
 
 ## Start
 
@@ -36,7 +36,7 @@ Use PowerShell 7 for MaskInput. Sign out of any previous session and sign in as 
 - Select **Attendance** and a class. Use Daily for gate attendance or a subject for lesson attendance. Changes to saved statuses require a reason. Admin can edit beyond the configured lock interval.
 - **Fee Management → New voucher** uses the class fee less the fixed student discount. Select a student or a class for a smaller batch. Payment methods are descriptive entries only. Use Payments to reverse a receipt. The dashboard collection metric counts payments received this month. The ring summarizes all vouchers.
 - **Exams & Results** uses the selected class, exam and subject. Save marks before printing. The principal can lock a marks sheet. Report cards aggregate recorded marks by exam. Positions use visible exam records and appear in staff views. Use the browser print dialog to save PDF files.
-- **Learning Hub** supports notes, attachments up to 2 MB each, live links, assignments and single-question quizzes with a case-insensitive answer. Use a separate lesson for each question.
+- **Learning Hub** supports notes, attachments up to 2 MB each, live links, assignments and quizzes. Put questions in order in the instructions. Enter one answer per line in the same order. Grading ignores capitalization.
 - **Settings → School data export** downloads a JSON snapshot of the principal's data. Keep exports private. The server checks hourly and creates a SQLite snapshot at the first run each day. To test recovery, stop the server, copy a dated snapshot as school.db in a fresh folder and set DATA_DIR to that folder. Preserve the original. Backups contain sensitive data including sessions.
 
 ## Checks
@@ -45,18 +45,36 @@ Use PowerShell 7 for MaskInput. Sign out of any previous session and sign in as 
 - Set `$env:UI=1` before running tests to exercise admissions, collections and report filters using installed Chrome.
 - With the demo running, `node check.js` checks navigation, Excel download, report card printing, Urdu direction, narrow layout and demo logins.
 
-## Scope and remaining work
-
-This is a local MVP. English and Urdu RTL are available, with some forms, reports and messages still in English. The manifest and service worker cache interface assets. Data operations require the running server.
-
-- Platform and academics still need configurable permissions and multiple roles per account, account lifecycle and password reset, automated billing and renewal alerts, session archives and full year rollover.
-- Attendance still needs device integration, offline synchronization, automatic late checks and period identifiers. The cutoff field is stored for future use. Teacher access operates at class level. Subject permissions need further refinement.
-- Fees support manual collection. Advanced concessions, automatic penalties, advance credit, recurring billing, gateway payments and SMS or WhatsApp delivery remain open. The late fee field is stored only.
-- Results still need GPA, configurable scales, weighting, special absence states, board templates and batch report cards. Payroll uses manual allowances, deductions and advances. Timetable conflicts are checked for identical start times. Leave balances and automatic deductions remain open.
-- Excel imports cover student, staff and marks templates. Column mapping and other import types, native mobile apps, multi-campus operations and advanced analytics remain open.
-- Before using live records, arrange HTTPS, review authorization and audit coverage, harden file handling, add data retention, off-site backup and restore procedures, and load-test with real school sizes. The current client loads role-visible records together. Large attachments and long histories increase transfer size. Demo credentials must never be exposed publicly.
-
-
 ## Render
 
 Use Node 24, build with npm ci, start with npm start, and use /healthz for readiness. On Render the app requires OWNER_EMAIL and OWNER_HASH. The latter is a random 20-byte salt and a 64-byte Node scrypt password digest, both hex encoded and joined with a colon. Keep these in Render environment settings. The initial database contains only the owner account. Create the first school and its principal under Schools. Free hosting uses temporary local storage, including for snapshots. Use test records only.
+
+## Operations
+
+- Platform owners have subscription entries, trial extensions, renewal reminders and account counts. Configure defaults under Platform. Use Manage to enter a tenant, and Return to platform to leave.
+- Principal accounts can add roles, disable logins, reset passwords and restrict actions under Users → Access. Select a role from the profile menu. Changes invalidate previous sessions. Export restrictions hide UI actions. Anyone who can view data can still copy it.
+- Create campuses and link classes to them. Analytics aggregates by campus. Campuses share the school tenant and staff. Separate schools have separate data.
+- Academic years archives roll over the school. Export a copy first. Rollover keeps students, classes and financial records and clears the current academic records described in the confirmation dialog. Attachments are excluded from the year snapshot. Promote classes separately with holdbacks.
+- Settings controls working days (Mon Tue Wed Thu Fri Sat), late arrival, dismissal, grade cutoffs, fee penalty defaults and report styles. Fee penalties apply only to new vouchers and stop when fully settled. Set custom tuition, percentage and fixed discounts and transport per student. Use Fee plans → Generate for a month or issue individual vouchers in advance. Advances are recorded separately. Use Advance as the payment method to consume available credit.
+- Set up subject and period assignments in Timetable. Substitutes have class access. Class in-charges have all subjects. For period attendance, open the timetable row. Admin corrections take precedence over gate taps.
+- Exams support subject weights, percentage thresholds, absences, leave and exemptions. Grades use school cutoffs. A linear four-point GPA is provided. Rankings are per section and exam based on marked subjects. Report layouts are unofficial styles, not certified board forms.
+- Calendar holidays and working days feed payroll and leave balances. The annual allowance is a calendar-year pool. Payroll snapshots basic salary and deducts recorded absences and approved unpaid days using scheduled working days. Advances and allowances are editable on individual salary records.
+
+## Card readers and mobile
+
+Use Cards → Add to assign a UID. A replacement blocks the previous card. Under Readers register each terminal and copy its one-time key. For a commercial reader send POST /reader/{school}/{device} with Authorization Bearer followed by the key, Content-Type application/json and a JSON body such as {"uid":"04AABB12","at":1798160400000}. Use real Unix milliseconds or omit at for current server time. Last sync indicates recent activity, not a continuous heartbeat. Duplicate scans are suppressed for the configured window. Treat UIDs as attendance identifiers only.
+
+USB keyboard readers can type into Gate attendance and press Enter. Web NFC requires a compatible browser and tags. Offline retries use local storage on a signed-in device and require reconnecting in the same session context. Use trusted devices. Protect them against local access and clear queues before leaving.
+
+The Android pilot is a role-aware WebView with native NFC-A/B tag reads, printing and file selection. Build with PowerShell 7, JDK 21 and Android SDK 35 using android/build.ps1. The test APK and private pilot keystore are local to android/out. Keep the keystore and password file private. This is not a Play Store release. Real phones, background notifications, file downloads and physical readers require device validation.
+
+## Disabled-by-default integrations
+
+The following are adapter contracts for a trusted operator. Do not place provider secrets in the browser, in Git or in service URLs.
+
+- Set MESSAGE_URL to an HTTPS relay and MESSAGE_TOKEN to its bearer token. Messages → Compose previews recipients by class or attendance, dues and exam status. Send posts {school,channel,messages:[{to,text}]} to the relay. Log status Accepted means the relay accepted the request. A provider delivery receipt is separate. Automated sending and carrier-specific template approval are not enabled.
+- For online payments set GATEWAY_SECRET on the server and a trusted hosted HTTPS checkout URL in school settings. EduCore appends school, bill and amount to the checkout link. The payment adapter must independently verify the provider transaction, tenant and actual amount. Only that trusted adapter should POST /gateway/{school} with Authorization Bearer and the server secret plus JSON {bill,amount,reference,method}. Supported methods are JazzCash, Easypaisa, 1Bill and Bank. References are idempotent per school. A checkout link alone cannot mark a fee paid. These adapters require a provider account and a verified relay before use.
+
+## Pilot limits
+
+Free Render SQLite and local snapshots are temporary. Do not use real student records until persistent storage, external backups, restore drills, retention limits, additional security review, and multi-school load tests are complete. Some Urdu forms and reports still contain English. The mobile app shares the web UI. No iOS binary, push delivery, full loan amortization, automatic subscription collection or certified payment provider integration is included.

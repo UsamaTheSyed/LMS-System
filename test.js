@@ -22,11 +22,17 @@ try {
     let cookie = "";
     return async (k, data, blocked = false) => {
       let body =
-        k === "login"
-          ? { action: "login", email: role + "@demo.pk", password: "EduDemo26" }
-          : k
-            ? { action: "save", k, data }
-            : {};
+        typeof k === "object"
+          ? k
+          : k === "login"
+            ? {
+                action: "login",
+                email: role + "@demo.pk",
+                password: "EduDemo26",
+              }
+            : k
+              ? { action: "save", k, data }
+              : {};
       let r = await fetch("http://127.0.0.1:" + port + "/api", {
         method: "POST",
         headers: { cookie, "Content-Type": "application/json" },
@@ -121,6 +127,107 @@ try {
     ).submissions[0].feedback,
     "Correct • 1/1",
   );
+  let next = await admin("cards", { uid: "AB:CD:01", person: id });
+  assert.equal(next.cards[0].uid, "ABCD01");
+  await admin("cards", { uid: "abcd01", person: b.students[0].id }, true);
+  let device = await admin("devices", {
+    name: "Gate",
+    location: "Main",
+    status: "Active",
+  });
+  let reader =
+    "http://127.0.0.1:" +
+    port +
+    "/reader/" +
+    device.me.school +
+    "/" +
+    device.devices[0].id;
+  async function tap(uid, authorization = device.onceKey) {
+    let r = await fetch(reader, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + authorization,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ uid }),
+    });
+    return r.ok ? (await r.json()).status : r.status;
+  }
+  assert(!device.devices[0].hash);
+  assert.equal(await tap("ABCD01", "wrong"), 403);
+  assert.equal(await tap("000001"), "Unknown");
+  assert(["Present", "Late"].includes(await tap("ABCD01")));
+  assert.equal(await tap("ABCD01"), "Duplicate");
+  assert.equal((await admin()).gate[0].person, id);
+  assert.equal(
+    (await admin()).attendance[0].entries[id],
+    correction.entries[id],
+  );
+  await admin("cards", { ...next.cards[0], status: "Blocked" });
+  assert.equal((await admin()).cards[0].status, "Blocked");
+  assert(!(await teacher()).cards);
+  let setting = a.settings[0];
+  await admin("settings", { ...setting, late: 25, rule: "Daily" });
+  let due = new Date(Date.parse(a.today) - 2 * 86400000)
+    .toISOString()
+    .slice(0, 10);
+  let fee = (
+    await admin("fees", {
+      head: "Lab",
+      due,
+      month: due.slice(0, 7),
+      student: id,
+      amount: 500,
+    })
+  ).fees[0];
+  assert.equal(fee.outstanding, 550);
+  await admin(
+    "payments",
+    { bill: fee.id, amount: 550, method: "Advance" },
+    true,
+  );
+  await admin("credits", { student: id, amount: 550, method: "Bank" });
+  assert.equal(
+    (await admin("payments", { bill: fee.id, amount: 550, method: "Advance" }))
+      .fees[0].outstanding,
+    0,
+  );
+  let person = a.staff[0];
+  let monday = "2026-12-21";
+  await admin("leaves", {
+    person: person.id,
+    start: monday,
+    end: monday,
+    type: "Unpaid",
+    status: "Approved",
+  });
+  let salary = (
+    await admin("payroll", {
+      person: person.id,
+      month: "2026-12",
+      allowance: 0,
+      deduction: 0,
+      advance: 0,
+    })
+  ).payroll[0];
+  assert(salary.loss > 0 && salary.net < salary.basic);
+  let account = a.users.find((x) => x.role === "Teacher");
+  let control = async (action, data, blocked = false) =>
+    admin({ action, data }, undefined, blocked);
+  await control("access", {
+    id: account.id,
+    roles: ["Staff"],
+    restrictions: { marks: ["view"] },
+  });
+  let restricted = await teacher("login");
+  assert(!restricted.marks);
+  await teacher("marks", mark, true);
+  await teacher({ action: "role", data: { role: "Staff" } });
+  assert.equal((await teacher()).me.role, "Staff");
+  await teacher({ action: "role", data: { role: "Admin" } });
+  assert.equal((await teacher()).me.role, "Staff");
+  console.log("Passed card, device, balance, payroll and permission checks");
+
   let snapshot = readdirSync(dir).find(
     (s) => s.endsWith(".db") && s !== "school.db",
   );
@@ -157,7 +264,11 @@ try {
       }))
         await p.locator("dialog [name=" + key + "]").fill(value);
       await click("Save");
-      await p.locator("article tbody tr").filter({hasText:"Sample Student"}).first().waitFor();
+      await p
+        .locator("article tbody tr")
+        .filter({ hasText: "Sample Student" })
+        .first()
+        .waitFor();
       await click("Fee Management");
       await click("Collect");
       await p.locator("dialog input").fill("1000");
@@ -169,13 +280,45 @@ try {
       await click("Exams & Results");
       await click("Import");
       await click("x");
+      for (let el of await p.locator("nav button").all()) {
+        await el.click();
+        assert(await p.locator("h1").innerText());
+      }
+      await click("Gate attendance");
+      await p.locator("#uid").fill("331144");
+      await click("Tap");
+      await p.locator("td").filter({ hasText: "331144" }).first().waitFor();
+      await click("Cards");
+      await click("Add");
+      await click("Cancel");
+      await click("Users");
+      await click("Access");
+      await click("x");
+      await click("Fee Management");
+      await click("Ledger");
+      await click("x");
+      await click("Analytics");
+      await p.setViewportSize({ width: 390, height: 840 });
+      assert(
+        await p.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+      );
       assert.deepEqual(errors, []);
       console.log("Browser writes and report filters passed");
     } finally {
       await b.close();
     }
   }
+  const nextYear = await control("rollover", {
+    session: "2027–28",
+    start: "2027-04-01",
+    end: "2028-03-31",
+  });
+  assert.equal(nextYear.marks.length, 0);
+  assert(nextYear.archives[0].marks.length > 0);
+  assert(nextYear.fees.length > 0);
+  console.log("Passed session rollover");
 } finally {
   server.kill();
 }
-

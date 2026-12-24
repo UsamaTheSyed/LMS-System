@@ -122,7 +122,14 @@ const t = (x) => (ur ? tr[x] || x : x),
   money = (n) => "Rs " + N(n),
   sum = (a, f = (x) => x.amount) => a.reduce((v, x) => v + (+f(x) || 0), 0),
   fmt = (s, opt = { day: "numeric", month: "short", year: "numeric" }) =>
-    new Date(s + "T12:00").toLocaleDateString(ur ? "ur-PK" : "en-GB", opt),
+    cfg().format === "YYYY-MM-DD" && opt.year === "numeric" && !opt.weekday
+      ? s
+      : cfg().format === "DD/MM/YYYY" && opt.year === "numeric" && !opt.weekday
+        ? s.split("-").reverse().join("/")
+        : new Date(s + "T12:00").toLocaleDateString(
+            ur ? "ur-PK" : "en-GB",
+            opt,
+          ),
   I = (x) => (x ? '<i data-lucide="' + x + '"></i>' : ""),
   draw = () => lucide.createIcons(),
   list = (k) => D[k] || [],
@@ -135,7 +142,7 @@ const t = (x) => (ur ? tr[x] || x : x),
   pupils = () => list("students").filter((x) => x.status === "Active"),
   teachers = () => list("staff").filter((x) => x.job === "Teacher"),
   payments = () => list("payments").filter((x) => !x.reversed),
-  balance = (x) => x.amount - (D.paidTotals?.get(x.id) || 0),
+  balance = (x) => x.outstanding ?? x.amount - (D.paidTotals?.get(x.id) || 0),
   state = (x) =>
     balance(x) <= 0 ? "Paid" : x.due < D.today ? "Overdue" : "Pending",
   att = (d = D.today, sub = "Daily") =>
@@ -173,10 +180,7 @@ async function api(body = {}) {
 }
 window.onunhandledrejection = (e) => msg(e.reason.message);
 async function save(k, data) {
-  D = await api({ action: "save", k, data });
-  modal.close();
-  render();
-  msg(t("Saved"));
+  return submit({ action: "save", k, data });
 }
 async function init() {
   try {
@@ -198,7 +202,17 @@ async function init() {
   render();
 }
 function login() {
-  root.innerHTML = `<div class="login"><form class="card">${brand()}<h2>Sign in</h2><label>Email<input type=email required name=email></label><label>Password<input name=password required type=password></label><button class=primary>Sign in</button>${
+  document.documentElement.dir = ur ? "rtl" : "ltr";
+  root.innerHTML = `<div class="login"><form class="card">${brand()}<div class=welcome><img alt="" src="/school.svg"></div><h2>${ur ? "خوش آمدید" : "Welcome back"}</h2><p>${ur ? "اپنے اسکول کے اکاؤنٹ میں لاگ ان کریں" : "Sign in to your school account"}</p><label>${t("Email")}<input type=email autocomplete=username required name=email></label><label>${t("Password")}<input name=password autocomplete=current-password required type=password></label><button class=primary>${ur ? "لاگ ان" : "Sign in"} ${I("arrow-right")}</button><div class=langswitch>${btn(
+    ur ? "English" : "اردو",
+    "globe",
+    () => {
+      ur = !ur;
+      localStorage.ur = ur ? "1" : "0";
+      login();
+    },
+    "plain",
+  )}</div>${
     D.demo
       ? "<p>Demo accounts • EduDemo26</p>" +
         [
@@ -289,27 +303,56 @@ function render() {
   for (let p of payments())
     D.paidTotals.set(p.bill, (D.paidTotals.get(p.bill) || 0) + p.amount);
   if (D.login) return login();
+  if (localStorage.ur == null) ur = cfg().language === "Urdu";
   document.documentElement.dir = ur ? "rtl" : "ltr";
   document.documentElement.lang = ur ? "ur" : "en";
   date ||= D.today;
   let owner = D.me.role === "Owner",
     sections = owner
-      ? { System: ["schools", "audit"] }
+      ? { System: ["schools", "subscriptions", "platform", "audit"] }
       : {
           Overview: ["dashboard"],
           Management: ["students", "staff", "classes", "attendance", "fees"],
           Academics: ["marks", "timetable", "lessons", "notices"],
-          System: ["reports", "leaves", "payroll", "users", "audit"],
+          System: [
+            "reports",
+            "insights",
+            "leaves",
+            "payroll",
+            "users",
+            "audit",
+          ],
+          Operations: [
+            "scanner",
+            "cards",
+            "devices",
+            "events",
+            "campuses",
+            "archives",
+            "structures",
+            "credits",
+            "templates",
+            "messages",
+          ],
         };
-  if (owner && page !== "audit") page = "schools";
+  if (owner && !["audit", "platform", "subscriptions"].includes(page))
+    page = "schools";
   let nav = Object.entries(sections)
     .map(([label, keys]) => {
       let links = keys
-        .filter((k) => D[k] || ["dashboard", "reports"].includes(k))
+        .filter(
+          (k) =>
+            D[k] ||
+            (k === "scanner" && admin()) ||
+            (k === "insights" && admin()) ||
+            k === "dashboard" ||
+            (k === "reports" &&
+              (admin() || !D.me.restrictions?.reports?.includes("view"))),
+        )
         .map((k) =>
           btn(
             names[k],
-            icons[Object.keys(names).indexOf(k)],
+            moduleIcons[k] || icons[Object.keys(names).indexOf(k)],
             () => go(k),
             page === k ? "active" : "",
           ),
@@ -339,14 +382,17 @@ function render() {
     "plain language",
   )}${owner ? "" : btn("", "bell", () => go("notices"), "plain bell")}<button class="plain profile" data-f="${on(account)}">${avatar(D.me.name)}<span>${esc(D.me.name)}<small>${t(admin() ? "Principal" : D.me.role)}</small></span>${I("chevron-down")}</button></div></header>
 <article>${D.me.acting ? btn("Return to platform", "arrow-left", () => switchSchool(0)) : ""}<div class=row><h1>${t(names[page])}</h1><div class=tools>${page === "dashboard" ? "<span class=today>" + I("calendar-days") + fmt(D.today, { weekday: "long", day: "numeric", month: "long", year: "numeric" }) + "</span>" : exportsUI()}${admin() && page === "dashboard" ? btn("Quick actions", "plus", quick, "primary") : ""}</div></div>
-${page === "dashboard" ? dashboard() : page === "attendance" ? attendance() : page === "fees" ? fees() : page === "marks" ? marks() : page === "reports" ? reports() : manage()}</article></main>`;
+${extraPage() ?? (page === "dashboard" ? dashboard() : page === "attendance" ? attendance() : page === "fees" ? fees() : page === "marks" ? marks() : page === "reports" ? reports() : manage())}</article></main>`;
   draw();
+  if (page === "scanner") $("#uid")?.focus();
+  $("nav .active")?.scrollIntoView({ block: "nearest" });
 }
 function account() {
   popup(
     D.me.name,
     "<p>" +
       esc(D.me.email) +
+      rolePicker() +
       "</p>" +
       btn("Sign out", "log-out", () => $("footer button:last-child").click()),
   );
@@ -624,7 +670,15 @@ function schema(k) {
     p = pairs("staff"),
     s = pairs("students");
   return {
+    ...extraFields(),
     students: {
+      principal: "Principal remarks?",
+      custom: ["Custom tuition?", "number"],
+      percent: ["Discount %?", "number"],
+      route: "Transport route?",
+      transport: ["Transport fee?", "number"],
+      bform: ["B-Form?", "file"],
+      certificate: ["Birth certificate?", "file"],
       name: "Name",
       group: ["Class", c],
       guardian: "Guardian",
@@ -639,6 +693,8 @@ function schema(k) {
     },
     classes: {
       name: "Class",
+      campus: ["Campus?", [["", "Main"], ...pairs("campuses")]],
+      optional: "Optional subjects?",
       teacher: ["Teacher", p],
       subjects: "Subjects (comma separated)",
       fee: ["Monthly fee", "number"],
@@ -651,6 +707,8 @@ function schema(k) {
       qualification: "Qualification?",
       joined: ["Joining date", "date"],
       salary: ["Basic salary?", "number"],
+      quota: ["Annual leave quota?", "number"],
+      allowance: ["Monthly allowance?", "number"],
       file: ["Document?", "file"],
     },
     settings: {
@@ -658,6 +716,21 @@ function schema(k) {
       address: "Address",
       phone: "Phone",
       session: "Session",
+      start: ["Session start?", "date"],
+      end: ["Session end?", "date"],
+      week: "Working days (Mon Tue Wed Thu Fri Sat)?",
+      dismissal: ["Dismissal?", "time"],
+      window: ["Duplicate seconds?", "number"],
+      rule: ["Late fee", ["Fixed", "Daily"]],
+      scale: "Grade cutoffs A+, A, B, C?",
+      board: [
+        "Report layout",
+        ["School", "Punjab", "Sindh", "FBISE", "Cambridge"],
+      ],
+      header: "Header?",
+      language: ["Default language", ["English", "Urdu"]],
+      format: ["Date format", ["DD MMM YYYY", "DD/MM/YYYY", "YYYY-MM-DD"]],
+      checkout: ["Hosted payment URL?", "url"],
       pass: ["Pass percentage", "number"],
       due: ["Due day", "number"],
       late: ["Late fee (Rs)", "number"],
@@ -698,6 +771,9 @@ function schema(k) {
         ],
       ],
       time: ["Time", "time"],
+      end: ["End time?", "time"],
+      substitute: ["Substitute?", [["", "—"], ...p]],
+      period: "Period?",
       subject: "Subject",
       teacher: ["Teacher", p],
     },
@@ -708,7 +784,7 @@ function schema(k) {
       type: ["Type", ["Assignment", "Notes", "Live class", "Quiz"]],
       date: ["Date", "date"],
       message: ["Instructions", "textarea"],
-      solution: "Quiz answer? ",
+      solution: ["Quiz answers (one per line)?", "textarea"],
       link: ["Meeting link?", "url"],
       file: ["Attachment?", "file"],
     },
@@ -718,6 +794,8 @@ function schema(k) {
       subject: "Subject",
       date: ["Date", "date"],
       total: ["Total", "number"],
+      passing: ["Passing %?", "number"],
+      weight: ["Weight?", "number"],
     },
     users: {
       name: "Name",
@@ -745,6 +823,7 @@ function schema(k) {
       allowance: ["Allowances", "number"],
       deduction: ["Deductions", "number"],
       advance: ["Advance", "number"],
+      automatic: ["Attendance deductions", ["Yes", "No"]],
     },
   }[k];
 }
@@ -757,7 +836,7 @@ function form(title, fields, x, done) {
           let [label, type = "text", multi] = Array.isArray(f) ? f : [f],
             v =
               x[key] ??
-              (type === "date"
+              (type === "date" && !label.includes("?")
                 ? D.today
                 : type === "month"
                   ? D.today.slice(0, 7)
@@ -827,7 +906,16 @@ function form(title, fields, x, done) {
       } else if (el.multiple) v = [...el.selectedOptions].map((o) => +o.value);
       else if (
         el.type === "number" ||
-        ["group", "person", "teacher", "student", "bill"].includes(el.name)
+        [
+          "group",
+          "person",
+          "teacher",
+          "student",
+          "bill",
+          "campus",
+          "substitute",
+          "schoolId",
+        ].includes(el.name)
       )
         v = +v;
       obj[el.name] = v;
@@ -843,6 +931,13 @@ function form(title, fields, x, done) {
 }
 function edit(k, x = {}) {
   let fields = schema(k);
+  if (k === "staff" && !x.id) x.quota = 18;
+  if (k === "schools" && !x.id)
+    Object.assign(x, {
+      expiry: shiftDay(D.today, D.platform[0]?.trial || 30),
+      limit: D.platform[0]?.limit || 350,
+    });
+  if (k === "timetable" && x.id && x.period === "Break") x.subject = "Break";
   if (k === "schools" && !x.id)
     Object.assign(fields, {
       admin: "Principal name",
@@ -850,6 +945,18 @@ function edit(k, x = {}) {
       password: ["Password", "password"],
     });
   form(names[k], fields, x, (a) => {
+    if (k === "settings" && a.language !== cfg().language) {
+      ur = a.language === "Urdu";
+      localStorage.ur = ur ? "1" : "0";
+    }
+    if (
+      k === "settings" &&
+      a.scale &&
+      !/^\d{1,3}(,\s*\d{1,3}){3}$/.test(a.scale)
+    )
+      throw Error("Enter four cutoffs, e.g. 90,80,70,60");
+    if (k === "timetable" && a.end && a.time >= a.end)
+      throw Error("Check lesson time");
     if (k === "lessons" && a.type === "Quiz" && !a.solution)
       throw Error("Add the quiz answer");
     return save(k, a);
@@ -858,11 +965,17 @@ function edit(k, x = {}) {
 const can = (k) =>
   admin() ||
   D.me.role === "Owner" ||
+  (D.me.role === "Accountant" && ["structures", "credits"].includes(k)) ||
   (k === "lessons" && D.me.role === "Teacher") ||
   (k === "leaves" && !family());
 function manage() {
   let k = page,
-    rows = list(k),
+    rows = list(k).filter(
+      (a) =>
+        k !== "timetable" ||
+        ((!group || a.group == group) &&
+          (!filter || a.teacher == filter || a.substitute == filter)),
+    ),
     fields = schema(k) || {
       date: "Date",
       by: "User",
@@ -895,7 +1008,10 @@ function manage() {
     {
       students: ["admission", "name", "group", "guardian", "phone", "status"],
       classes: ["name", "teacher", "subjects", "fee"],
-      staff: ["name", "job", "phone", "joined"],
+      staff: ["name", "job", "phone", "joined", "balance"],
+      cards: ["uid", "person", "status", "issued", "blocked"],
+      devices: ["name", "location", "status", "lastSync", "count"],
+      messages: ["date", "channel", "message", "count", "status"],
       users: ["name", "email", "role"],
       lessons: ["title", "group", "subject", "type", "date"],
       notices: ["title", "date", "message"],
@@ -954,6 +1070,16 @@ function manage() {
   let data = rows.map((x) => [
     ...keys.map((key) => {
       let v = x[key];
+      if (key === "schoolId") return nameOf("schools", v);
+      if (key === "campus") return nameOf("campuses", v);
+      if (k === "cards" && key === "person") return holder(v);
+      if (key === "substitute") return v ? nameOf("staff", v) : "—";
+      if (key === "lastSync")
+        return v
+          ? esc(new Date(v).toLocaleString()) +
+              " " +
+              badge(Date.now() - v < 300000 ? "Online" : "Offline")
+          : "—";
       if (key === "name") return person(v);
       if (key === "status") return badge(v);
       if (key === "strength")
@@ -965,6 +1091,7 @@ function manage() {
       return esc(v ?? "—");
     }),
     "<div class=tools>" +
+      rowButtons(k, x) +
       (["students", "staff"].includes(k)
         ? btn("", "eye", () => profile(k, x))
         : "") +
@@ -987,11 +1114,26 @@ function manage() {
                 esc(x.month) +
                 "<h2>" +
                 money(net(x)) +
+                "<p>Basic " +
+                money(x.basic) +
+                " • Allowances " +
+                money(x.allowance) +
+                " • Advance " +
+                money(x.advance) +
+                " • Deductions " +
+                money(x.deduction) +
+                " • Unpaid days " +
+                N(x.unpaid || 0) +
+                " (" +
+                money(x.loss || 0) +
+                ")</p>" +
                 "</h2>",
             ),
           )
         : "") +
-      (can(k) && !["users", "audit"].includes(k) && (k !== "leaves" || admin())
+      (can(k) &&
+      !["users", "audit", "messages", "cards", "credits"].includes(k) &&
+      (k !== "leaves" || admin())
         ? btn("", "pencil", () => edit(k, x))
         : "") +
       "</div>",
@@ -999,12 +1141,13 @@ function manage() {
   return (
     "<section class=card><div class=bar>" +
     searchBox() +
+    extraButtons(k) +
     filters +
     (admin() && ["staff", "students"].includes(k)
       ? btn("Import", "upload", () => importRows(k))
       : "") +
     (admin() && k === "classes" ? btn("Promote", "arrow-up", promote) : "") +
-    (can(k) && k !== "audit"
+    (can(k) && !["audit", "messages"].includes(k)
       ? btn(
           k === "students" ? "Add student" : "Add",
           "plus",
@@ -1018,7 +1161,10 @@ function manage() {
   );
 }
 function net(x) {
-  return +get("staff", x.person).salary + x.allowance - x.deduction - x.advance;
+  return (
+    x.net ??
+    +get("staff", x.person).salary + x.allowance - x.deduction - x.advance
+  );
 }
 function promote() {
   form(
@@ -1109,6 +1255,8 @@ function profile(k, x) {
         esc(x.guardian),
         esc(x.phone),
         download(x.file),
+        download(x.bform),
+        download(x.certificate),
       ]
         .filter(Boolean)
         .join(" · ") +
@@ -1118,6 +1266,7 @@ function profile(k, x) {
       N(individual(x.id, student ? "Daily" : "Staff")) +
       "%</h3>" +
       subjectsTable(x.id) +
+      profileHistory(x, student) +
       table(
         ["Date", "Subject", "Status"],
         list("attendance")
@@ -1144,7 +1293,10 @@ function profile(k, x) {
           btn("ID card", "contact", () =>
             printDoc(
               "Student ID",
-              person(x.name) +
+              (x.photo?.url?.startsWith("data:image/")
+                ? '<img width=70 src="' + esc(x.photo.url) + '"> '
+                : "") +
+                esc(x.name) +
                 " • " +
                 esc(x.admission) +
                 " • " +
@@ -1189,7 +1341,7 @@ function lesson(x) {
   popup(
     x.title,
     "<p>" +
-      esc(x.message) +
+      esc(x.message).replaceAll("\n", "<br>") +
       "</p>" +
       download(x.file) +
       (x.link && /^https?:\/\//.test(x.link)
@@ -1221,7 +1373,10 @@ function lesson(x) {
                   form(
                     "Assignment",
                     {
-                      answer: ["Answer", "textarea"],
+                      answer: [
+                        x.type === "Quiz" ? "One answer per line" : "Answer",
+                        "textarea",
+                      ],
                       file: ["Attachment?", "file"],
                     },
                     { student: list("students")[0].id, lesson: x.id },
@@ -1261,7 +1416,15 @@ function attendance() {
   let staff = view === "staff" || D.me.role === "Staff",
     write = admin() || (D.me.role === "Teacher" && !staff);
   if (!staff && !group && write) group = classes()[0]?.id;
-  let subs = ["Daily", ...subjects()],
+  let subs = [
+      ...new Set([
+        "Daily",
+        ...subjects(),
+        ...list("timetable")
+          .filter((t) => t.group == group && t.period)
+          .map((t) => t.subject + " • " + t.period),
+      ]),
+    ],
     sub = staff ? "Staff" : subject,
     a = att(date, sub),
     rows = staff
@@ -1335,7 +1498,29 @@ function subjects() {
     ...new Set(
       classes()
         .filter((x) => !group || x.id == group)
-        .flatMap((x) => x.subjects.split(",").map((s) => s.trim())),
+        .flatMap((x) =>
+          [
+            ...(x.subjects || "").split(","),
+            ...(x.optional || "").split(","),
+            ...list("timetable")
+              .filter((a) => a.group === x.id)
+              .map((a) => a.subject),
+          ]
+            .map((s) => s.trim())
+            .filter(
+              (s) =>
+                s &&
+                s !== "Break" &&
+                (D.me.role !== "Teacher" ||
+                  x.teacher === D.me.person ||
+                  list("timetable").some(
+                    (a) =>
+                      a.group === x.id &&
+                      a.subject === s &&
+                      [a.teacher, a.substitute].includes(D.me.person),
+                  )),
+            ),
+        ),
     ),
   ];
 }
@@ -1354,11 +1539,13 @@ function voucher() {
       ],
       month: ["Month", "month"],
       head: "Fee head",
+      repeat: ["Number of months", "number"],
       amount: ["Amount (blank for class fee)?", "number"],
       due: ["Due date", "date"],
     },
     {
       head: "Tuition",
+      repeat: 1,
       due:
         D.today.slice(0, 8) + String(Math.min(28, cfg().due)).padStart(2, "0"),
     },
@@ -1369,13 +1556,7 @@ function voucher() {
             (!x.scope || p.group == x.scope) &&
             (!x.student || p.id === x.student),
         )
-        .map((p) => ({
-          student: p.id,
-          month: x.month,
-          due: x.due,
-          head: x.head,
-          amount: (x.amount || get("classes", p.group).fee) - (p.discount || 0),
-        }));
+        .flatMap((p) => makeBills(p, x));
       if (!rows.length) throw Error("Check class and student");
       return save("fees", rows);
     },
@@ -1454,6 +1635,7 @@ function fees() {
               money(balance(x)),
               badge(state(x)),
               print +
+                billButtons(x) +
                 (!family() && balance(x) > 0
                   ? btn(
                       "Collect",
@@ -1465,7 +1647,13 @@ function fees() {
                             amount: ["Amount", "number"],
                             method: [
                               "Method",
-                              ["Cash", "Bank", "JazzCash", "Easypaisa"],
+                              [
+                                "Cash",
+                                "Bank",
+                                "JazzCash",
+                                "Easypaisa",
+                                "Advance",
+                              ],
                             ],
                           },
                           { bill: x.id, amount: balance(x) },
@@ -1502,6 +1690,10 @@ function slip(x, history) {
           nameOf("classes", p.group) +
           "</p>" +
           esc(b.head) +
+          " • Discount " +
+          money(b.discount || 0) +
+          " • Late " +
+          money(b.fine || 0) +
           " • " +
           esc(b.month) +
           " • " +
@@ -1518,107 +1710,6 @@ function slip(x, history) {
           "</p></div>",
       )
       .join(""),
-  );
-}
-function grade(v) {
-  return v < cfg().pass
-    ? "F"
-    : v >= 90
-      ? "A+"
-      : v >= 80
-        ? "A"
-        : v >= 70
-          ? "B"
-          : v >= 60
-            ? "C"
-            : "D";
-}
-function results(rows) {
-  let total = sum(rows, (x) => x.total),
-    score = sum(rows, (x) => x.score),
-    pct = (100 * score) / (total || 1);
-  return (
-    table(
-      ["Exam", "Subject", "Marks", "Grade", "Result"],
-      rows.map((x) => [
-        esc(x.exam),
-        esc(x.subject),
-        esc(x.score) + " / " + esc(x.total),
-        grade((100 * x.score) / x.total),
-        badge((x.score * 100) / x.total >= cfg().pass ? "Pass" : "Fail"),
-      ]),
-    ) +
-    (rows.length
-      ? "<p>" +
-        t("Total") +
-        " " +
-        score +
-        " / " +
-        total +
-        " • " +
-        N(pct) +
-        "% • " +
-        grade(pct) +
-        "</p>"
-      : "")
-  );
-}
-function summary(p) {
-  let rows = list("marks").filter((m) => m.student === p.id),
-    exams = [...new Set(rows.map((x) => x.exam))];
-  return exams
-    .map((label) => {
-      let marks = rows.filter((m) => m.exam === label);
-      let peers = list("marks").filter(
-        (m) => m.exam === label && m.group === marks[0].group,
-      );
-      let scores = {};
-      for (let m of peers) {
-        let v = (scores[m.student] ??= { total: 0, score: 0 });
-        v.total += m.total;
-        v.score += m.score;
-      }
-      let pct = (v) => v.score / v.total;
-      let rank =
-        1 +
-        Object.values(scores).filter((v) => pct(v) > pct(scores[p.id])).length;
-      return (
-        "<h3>" +
-        esc(label) +
-        (!family()
-          ? " • " +
-            t("Position") +
-            " " +
-            rank +
-            " / " +
-            Object.keys(scores).length
-          : "") +
-        "</h3>" +
-        results(marks)
-      );
-    })
-    .join("");
-}
-function reportCard(p) {
-  printDoc(
-    t("Report card"),
-    "<h2>" +
-      esc(p.name) +
-      "</h2>" +
-      nameOf("classes", p.group) +
-      " • " +
-      esc(p.admission) +
-      " • " +
-      t("Attendance") +
-      " " +
-      N(individual(p.id)) +
-      "%" +
-      summary(p) +
-      "<p>" +
-      t("Teacher") +
-      " ____________________ &nbsp; " +
-      t("Principal") +
-      " ____________________</p>",
   );
 }
 async function uploadMarks(rows, total) {
@@ -1712,7 +1803,12 @@ function marks() {
         exam,
         subject,
         total: +$("#total").value,
-        score: $("#score" + p.id).value,
+        outcome: $("#outcome" + p.id).value,
+        remarks: $("#remark" + p.id).value,
+        score:
+          $("#outcome" + p.id).value === "Scored"
+            ? $("#score" + p.id).value
+            : "0",
         locked: $("#lock")?.checked || false,
         date: D.today,
       }))
@@ -1754,11 +1850,14 @@ function marks() {
           edit("exams", { group, subject, exam, total }),
         )
       : "") +
+    btn("Class cards", "printer", () =>
+      printDoc(t("Report card"), rows.map(cardHTML).join("")),
+    ) +
     btn("Import", "upload", () => uploadMarks(rows, +$("#total").value)) +
     btn("Save marks", "save", saveMarks, "primary") +
     "</div>" +
     table(
-      ["Student", "Marks", "Grade", "Result"],
+      ["Student", "Marks", "Grade", "Status", "Remarks", "Result"],
       rows.map((p) => {
         let x = old.find((m) => m.student === p.id);
         return [
@@ -1768,7 +1867,13 @@ function marks() {
             ' value="' +
             esc(x?.score) +
             '">',
-          x ? grade((x.score * 100) / x.total) : "—",
+          x ? esc(grade((x.score * 100) / x.total, x.pass)) : "—",
+          select(
+            ["Scored", "Absent", "Leave", "Exempt"],
+            x?.outcome,
+            () => {},
+          ).replace("<select", "<select id=outcome" + p.id),
+          "<input id=remark" + p.id + ' value="' + esc(x?.remarks) + '">',
           btn("Report card", "printer", () => reportCard(p)),
         ];
       }),
@@ -1810,7 +1915,9 @@ function reports() {
     "payments",
     "marks",
     "payroll",
-  ].filter((k) => D[k]);
+  ].filter(
+    (k) => D[k] && (admin() || !D.me.restrictions?.[k]?.includes("export")),
+  );
   if (!choices.includes(view)) view = choices[0];
   let sub = view === "attendance" ? subject : "Daily",
     rows = list(view).filter(
@@ -1824,7 +1931,16 @@ function reports() {
   let content =
     view === "attendance"
       ? table(
-          ["Name", "Present", "Absent", "Attendance"],
+          [
+            "Name",
+            "Present",
+            "Absent",
+            "Late",
+            "Leave",
+            "Half day",
+            "Early leave",
+            "Attendance",
+          ],
           (sub === "Staff"
             ? list("staff")
             : pupils().filter((x) => !group || x.group == group)
@@ -1837,6 +1953,9 @@ function reports() {
               esc(p.name),
               a.filter((v) => v === "Present").length,
               a.filter((v) => v === "Absent").length,
+              ...["Late", "Leave", "Half day", "Early leave"].map(
+                (s) => a.filter((v) => v === s).length,
+              ),
               N(rate(a)) + "%",
             ];
           }),
@@ -1858,12 +1977,17 @@ function reports() {
                 nameOf("classes", m.group),
                 esc(m.exam),
                 esc(m.subject),
-                N(m.score) + " / " + N(m.total),
-                grade((m.score * 100) / m.total),
+                m.outcome && m.outcome !== "Scored"
+                  ? esc(m.outcome)
+                  : N(m.score) + " / " + N(m.total),
+                ["Leave", "Exempt"].includes(m.outcome)
+                  ? "—"
+                  : grade((m.score * 100) / m.total, m.pass),
               ]),
             )
           : null;
   if (view === "marks") {
+    rows = rows.filter((x) => !["Exempt", "Leave"].includes(x.outcome));
     let subjects = [...new Set(rows.map((x) => x.subject))];
     content =
       table(
@@ -1876,7 +2000,13 @@ function reports() {
             esc(s),
             N(Math.max(...a)) + "%",
             N(sum(a, (x) => x) / a.length) + "%",
-            N((100 * a.filter((x) => x >= cfg().pass).length) / a.length) + "%",
+            N(
+              (100 *
+                rows.filter(
+                  (x) => x.subject === s && (100 * x.score) / x.total >= x.pass,
+                ).length) /
+                a.length,
+            ) + "%",
           ];
         }),
       ) +
@@ -1885,7 +2015,7 @@ function reports() {
   }
   if (!content) {
     let keys = Object.keys(rows[0] || {}).filter(
-      (k) => !["photo", "file", "id"].includes(k),
+      (k) => !["photo", "bform", "certificate", "file", "id"].includes(k),
     );
     if (view === "fees") keys.push("balance");
     content = table(
@@ -1904,6 +2034,15 @@ function reports() {
       ),
     );
   }
+  if (view === "payments")
+    content =
+      table(
+        ["Cashier", "Total"],
+        [...new Set(rows.map((a) => a.by))].map((by) => [
+          esc(by),
+          money(sum(rows.filter((p) => !p.reversed && p.by === by))),
+        ]),
+      ) + content;
   if (view === "payments")
     content =
       "<p>" +
@@ -1926,7 +2065,16 @@ function reports() {
       : "") +
     (view === "attendance"
       ? select(
-          ["Daily", ...subjects(), ...(D.staff ? ["Staff"] : [])],
+          [
+            ...new Set([
+              "Daily",
+              ...subjects(),
+              ...list("attendance")
+                .map((a) => a.subject)
+                .filter((a) => a !== "Staff"),
+              ...(D.staff ? ["Staff"] : []),
+            ]),
+          ],
           subject,
           (v) => {
             subject = v;
@@ -1940,6 +2088,7 @@ function reports() {
   );
 }
 function exportsUI() {
+  if (D.me.restrictions?.[page]?.includes("export") && !admin()) return "";
   return (
     btn("Excel", "download", excel) +
     btn("Print", "printer", () =>
@@ -1967,6 +2116,8 @@ function printDoc(title, body) {
     "<h2>" +
     esc(c.name) +
     "</h2>" +
+    esc(c.header) +
+    " " +
     esc(c.address) +
     " " +
     esc(c.phone) +
@@ -2018,53 +2169,6 @@ async function excel(template) {
   sheet.getRow(1).font = { bold: true };
   downloadBlob(await w.xlsx.writeBuffer(), page + ".xlsx");
 }
-async function importRows(k) {
-  let fields =
-    k === "students"
-      ? ["name", "class", "guardian", "phone", "admission"]
-      : ["name", "job", "phone", "email"];
-  popup(
-    "Import",
-    btn("Excel template", "download", () => excel(fields)) +
-      '<input type=file accept=".xlsx"><div id=preview></div>',
-  );
-  $("dialog input").onchange = async (e) => {
-    let w = await workbook();
-    await w.xlsx.load(await e.target.files[0].arrayBuffer());
-    let [cols, ...rows] = w.worksheets[0].getSheetValues().slice(1),
-      seen = new Set(list(k).map((x) => x.admission || x.email)),
-      errors = [];
-    let data = rows.map((r, i) => {
-      let x = Object.fromEntries(
-          fields.map((f) => [f, String(r[cols.indexOf(f)] ?? "").trim()]),
-        ),
-        id = x.admission || x.email;
-      if (k === "students") {
-        x.group = classes().find((c) => c.name === x.class)?.id;
-        x.status = "Active";
-      }
-      if (!id || !x.name || seen.has(id) || (k === "students" && !x.group))
-        errors.push(i + 2);
-      seen.add(id);
-      return x;
-    });
-    $("#preview").innerHTML =
-      (errors.length
-        ? "Missing, duplicate or invalid rows " + errors.join(", ")
-        : btn(
-            "Confirm " + data.length,
-            "check",
-            () => save(k, data),
-            "primary",
-          )) +
-      table(
-        fields,
-        data.map((x) => fields.map((f) => esc(x[f]))),
-      );
-    draw();
-  };
-}
-init();
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js");
 document.addEventListener("pointerdown", (e) => {
   if (!e.target.closest("aside,.mobile"))

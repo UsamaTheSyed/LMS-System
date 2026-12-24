@@ -1,11 +1,12 @@
 self.addEventListener("install", (event) =>
   event.waitUntil(
     caches
-      .open("educore-v1")
+      .open("educore-v2")
       .then((cache) =>
         cache.addAll([
           "/",
           "/app.js",
+          "/operations.js",
           "/style.css",
           "/icons.js",
           "/font.woff2",

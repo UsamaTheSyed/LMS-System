@@ -66,7 +66,7 @@ Use Cards → Add to assign a UID. A replacement blocks the previous card. Under
 
 USB keyboard readers can type into Gate attendance and press Enter. Web NFC requires a compatible browser and tags. Offline retries use local storage on a signed-in device and require reconnecting in the same session context. Use trusted devices. Protect them against local access and clear queues before leaving.
 
-The Android pilot is a role-aware WebView with native NFC-A/B tag reads, printing and file selection. Build with PowerShell 7, JDK 21 and Android SDK 35 using android/build.ps1. The test APK and private pilot keystore are local to android/out. Keep the keystore and password file private. This is not a Play Store release. Real phones, background notifications, file downloads and physical readers require device validation.
+Use the responsive school website on phones and desktops.
 
 ## Disabled-by-default integrations
 
@@ -77,4 +77,4 @@ The following are adapter contracts for a trusted operator. Do not place provide
 
 ## Pilot limits
 
-Free Render SQLite and local snapshots are temporary. Do not use real student records until persistent storage, external backups, restore drills, retention limits, additional security review, and multi-school load tests are complete. Some Urdu forms and reports still contain English. The mobile app shares the web UI. No iOS binary, push delivery, full loan amortization, automatic subscription collection or certified payment provider integration is included.
+Free Render SQLite and local snapshots are temporary. Do not use real student records until persistent storage, external backups, restore drills, retention limits, additional security review, and multi-school load tests are complete. Some Urdu forms and reports still contain English. No native app, push delivery, full loan amortization, automatic subscription collection or certified payment provider integration is included.

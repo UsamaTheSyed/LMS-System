@@ -732,9 +732,7 @@ function scan(uid) {
 }
 let nfc;
 async function startNFC() {
-  if (window.eduNative)
-    return msg("NFC reader active. Hold a card near your phone.");
-  if (!window.NDEFReader) throw Error("Use Android NFC or a USB reader");
+  if (!window.NDEFReader) throw Error("Use a Web NFC browser or a USB reader");
   if (nfc) return;
   let reader = new NDEFReader();
   await reader.scan();
